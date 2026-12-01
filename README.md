@@ -4,12 +4,12 @@ Go to project root and run:
 
 source .venv/bin/activate
 uv sync
-uv run bitnetc
+bitnetc (or uv run bitnetc)
 ```
 
 To run with debug level logs:
 ```
-uv run bitnetc --debug
+bitnetc --debug (or uv run bitnetc --debug)
 ```
 
 
