@@ -21,7 +21,7 @@ dependencies = [
 bitnetc = "bitnet_compiler:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/bitnet_compiler"]
+packages = ["bitnet_compiler"]
 
 
 [project.optional-dependencies]
