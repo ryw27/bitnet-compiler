@@ -1,69 +1,57 @@
-"""Frontend: turn a Hugging Face checkpoint into a validated torch.export graph.
+"""BitNet compiler CLI entry point."""
 
-Run from the repo root with `uv run python -m frontend`. From Python:
-
-    from frontend.model_specs import MODELS
-    from frontend.pipeline import run
-
-    result = run(MODELS["bitnet-b1.58-2b-4t"])
-    result.program  # the validated ExportedProgram
-"""
-
-import os
 import sys
-from datetime import datetime
+from pathlib import Path
 
 import click
 from loguru import logger
-from platformdirs import user_log_dir
 from safetensors import safe_open
 
-MODEL_DIR = "./models/bitnet-b1.58-2B-4T/"
+MODEL_DIR = Path("./models/bitnet-b1.58-2B-4T/")
 MODEL_ID = "microsoft/bitnet-b1.58-2B-4T"
 
+LOG_DIR = Path("./logs")
+LOG_FORMAT = "<green>{time:YYYY-MM-DD HH:mm}</> <level>{level:<7}</> {message}"
 
-def setup_logging(debug: bool):
-    """Setup loguru logger"""
-    log_dir = user_log_dir("bitnet_compiler", ensure_exists=True)
-    log_file_path = os.path.join(
-        log_dir, f"bitnet_compiler_{datetime.now().strftime('%Y-%m-%d')}.log"
-    )
 
-    log_format = "<green>{time}</> <level>{level}</> {message}"
-    log_level = "DEBUG" if debug else "INFO"
+def setup_logging(debug: bool) -> None:
+    """Configure loguru for stderr and a per-run log under logs/."""
+    # log_dir = user_log_dir("bitnet_compiler", ensure_exists=True)
+    # log_file_path = os.path.join(
+    #     log_dir, f"bitnet_compiler_{datetime.now().strftime('%Y-%m-%d')}.log"
+    # )
 
-    # Remove preconfigured handlers
+    LOG_DIR.mkdir(exist_ok=True)
+    latest = LOG_DIR / "latest.log"
+    if latest.exists():
+        n = sum(1 for _ in LOG_DIR.glob("run-*.log")) + 1
+        latest.rename(LOG_DIR / f"run-{n:03d}.log")
+
+    level = "DEBUG" if debug else "INFO"
     logger.remove()
-
-    logger.add(
-        log_file_path,
-        format=log_format,
-        level=log_level,
-    )
-    logger.add(
-        sys.stderr,
-        colorize=True,
-        format=log_format,
-        level=log_level,
-    )
+    logger.add(latest, format=LOG_FORMAT, level=level)
+    logger.add(sys.stderr, format=LOG_FORMAT, level=level, colorize=True)
 
 
 @click.command()
 @click.option("--debug", is_flag=True, help="Enable debug logging")
-def main(debug: bool):
-    """Orchestrate the entire compilation flow"""
+def main(debug: bool) -> None:
+    """Run the BitNet compilation flow."""
     setup_logging(debug)
 
-    # We have 30 layers, all are the same
-    with safe_open(MODEL_DIR + "model.safetensors", framework="pt", device="cpu") as model:
+    logger.info("=============== Starting New Run ===============")
+
+    weights = MODEL_DIR / "model.safetensors"
+    with safe_open(str(weights), framework="pt", device="cpu") as model:
+        # All 30 layers share the same structure
         # model.eval()
         # first_tensor = f.get_tensor(f.keys()[0])
         # print(f.keys()[0], tuple(first_tensor.shape), first_tensor.dtype)
         # last_tensor = f.get_tensor(f.keys()[-1])
         # print(f.keys()[-1], tuple(last_tensor.shape), last_tensor.dtype)
-        print(model.keys()[3])
-        t = model.get_tensor(model.keys()[3])
-        print(model, tuple(t.shape), t.dtype)
         # for k in list(f.keys()):
         #     t = f.get_tensor(k)
         #     print(k, tuple(t.shape), t.dtype)
+        key = model.keys()[3]
+        tensor = model.get_tensor(key)
+        logger.info("{}  shape={}  dtype={}", key, tuple(tensor.shape), tensor.dtype)

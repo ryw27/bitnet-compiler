@@ -13,7 +13,6 @@ dependencies = [
   "torch==2.15.0",
   "transformers==5.23.0",
   "loguru==0.8.0",
-  "platformdirs==4.14.8",
   "click>=8.5.1",
 ]
 
