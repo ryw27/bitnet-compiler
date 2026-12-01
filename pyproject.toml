@@ -14,6 +14,7 @@ dependencies = [
   "transformers==5.23.0",
   "loguru==0.8.0",
   "platformdirs==4.14.8",
+  "click>=8.5.1",
 ]
 
 
@@ -45,4 +46,9 @@ select = [
 ]
 ignore = [
   "E501", # Don't fail linting on long lines
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
 ]

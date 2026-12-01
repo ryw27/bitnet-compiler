@@ -13,16 +13,17 @@ import os
 import sys
 from datetime import datetime
 
+import click
 from loguru import logger
 from platformdirs import user_log_dir
 from safetensors import safe_open
-from transformers import AutoModelForCausalLM, AutoTokenizer
 
 MODEL_DIR = "./models/bitnet-b1.58-2B-4T/"
 MODEL_ID = "microsoft/bitnet-b1.58-2B-4T"
 
 
 def setup_logging(debug: bool):
+    """Setup loguru logger"""
     log_dir = user_log_dir("bitnet_compiler", ensure_exists=True)
     log_file_path = os.path.join(
         log_dir, f"bitnet_compiler_{datetime.now().strftime('%Y-%m-%d')}.log"
@@ -31,7 +32,8 @@ def setup_logging(debug: bool):
     log_format = "<green>{time}</> <level>{level}</> {message}"
     log_level = "DEBUG" if debug else "INFO"
 
-    logger.remove()  # Remove preconfigured handlers
+    # Remove preconfigured handlers
+    logger.remove()
 
     logger.add(
         log_file_path,
@@ -46,24 +48,22 @@ def setup_logging(debug: bool):
     )
 
 
-def main():
+@click.command()
+@click.option("--debug", is_flag=True, help="Enable debug logging")
+def main(debug: bool):
     """Orchestrate the entire compilation flow"""
-    setup_logging(False)
-    #
-    # tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR, local_files_only=True)
-    #
-    # model = AutoModelForCausalLM.from_pretrained(MODEL_DIR, local_files_only=True)
-    # model.eval()
+    setup_logging(debug)
 
     # We have 30 layers, all are the same
-    with safe_open(MODEL_DIR + "model.safetensors", framework="pt", device="cpu") as f:
+    with safe_open(MODEL_DIR + "model.safetensors", framework="pt", device="cpu") as model:
+        # model.eval()
         # first_tensor = f.get_tensor(f.keys()[0])
         # print(f.keys()[0], tuple(first_tensor.shape), first_tensor.dtype)
         # last_tensor = f.get_tensor(f.keys()[-1])
         # print(f.keys()[-1], tuple(last_tensor.shape), last_tensor.dtype)
-        print(f.keys()[3])
-        t = f.get_tensor(f.keys()[3])
-        print(t, tuple(t.shape), t.dtype)
+        print(model.keys()[3])
+        t = model.get_tensor(model.keys()[3])
+        print(model, tuple(t.shape), t.dtype)
         # for k in list(f.keys()):
         #     t = f.get_tensor(k)
         #     print(k, tuple(t.shape), t.dtype)
