@@ -1,2 +1,0 @@
-class FrontendError(Exception):
-    pass
