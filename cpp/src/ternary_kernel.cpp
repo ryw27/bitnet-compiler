@@ -7,21 +7,34 @@ void projection(int8_t* input, int8_t* weights_t, int8_t* output, int64_t in_wid
                 int64_t in_height, int64_t w_width, int64_t w_height) {
     int64_t out_width = w_width;
     int64_t out_height = in_height;
-    for (size_t i = 0; i < out_width; ++i) {
-        for (size_t j = 0; j < out_height; ++j) {
-            int8_t pvalue = 0;
-            for (size_t k = 0; k < in_width; ++k) {
-                int8_t weight_val = weights_t[k * w_width + j];
-                switch (weight_val) {
-                case 1:
-                    pvalue += input[i * in_width + k];
-                case -1:
-                    pvalue -= input[i * in_width + k];
-                }
+    at::parallel_for(
+        0, out_width, bitnet::grain_size(out_width), [&](int64_t begin_i, int64_t end_i) {
+            for (size_t i = begin_i; i < end_i; ++i) {
+                at::parallel_for(
+                    0, out_height, bitnet::grain_size(out_height),
+                    [&](int64_t begin_j, int64_t end_j) {
+                        for (size_t j = begin_j; j < end_j; ++j) {
+                            int8_t pvalue = at::parallel_reduce(
+                                0, in_width, bitnet::grain_size(in_width), 0,
+                                [&](int64_t begin_k, int64_t end_k, int8_t init) -> float {
+                                    int8_t intermediate = init;
+                                    for (size_t k = begin_k; k < end_k; ++k) {
+                                        int8_t weight_val = weights_t[k * w_width + j];
+                                        switch (weight_val) {
+                                        case 1:
+                                            intermediate += input[i * in_width + k];
+                                        case -1:
+                                            intermediate -= input[i * in_width + k];
+                                        }
+                                    }
+                                    return intermediate;
+                                },
+                                [](int8_t a, int8_t b) -> int8_t { return a + b; });
+                            output[i * out_width + j] = pvalue;
+                        }
+                    });
             }
-            output[i * out_width + j] = pvalue;
-        }
-    }
+        });
 }
 
 torch::Tensor kernel(const torch::Tensor& activations, const torch::Tensor& weights) {
