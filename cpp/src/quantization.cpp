@@ -9,9 +9,9 @@ float max_abs_matrix_val(const float *matrix, int64_t total_elements) {
         [&](int64_t begin, int64_t end, float init) -> float {
             float intermediate = init;
             for (int64_t i = begin; i < end; ++i) {
-                result = fmax(result, fabs(matrix[i]));
+                intermediate = fmax(intermediate, fabs(matrix[i]));
             }
-            return result;
+            return intermediate;
         },
         [](float a, float b) -> float { return fmax(a, b); });
     return result;

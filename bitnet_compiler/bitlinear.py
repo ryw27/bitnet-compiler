@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import torch
 import torch.fx as fx
 import torch.nn as nn
@@ -14,6 +16,23 @@ OP_TARGETS = {
 }
 
 VOCAB_SIZE = 128256
+
+
+def load_native_ops() -> None:
+    library_dir = Path(__file__).resolve().parents[1] / "build"
+    libraries = sorted(library_dir.glob("bitnet_ops*.so"))
+    if not libraries:
+        raise ImportError(
+            f"Native BitNet ops not found in {library_dir}; build with "
+            "`cmake -S . -B build && cmake --build build --target bitnet_ops`"
+        )
+    if len(libraries) > 1:
+        raise ImportError(f"Multiple native BitNet ops found in {library_dir}: {libraries}")
+    torch.ops.load_library(str(libraries[0]))
+
+
+# Registers torch.ops.bitnet_cpp.* (TORCH_LIBRARY in cpp/src/ternary_kernel.cpp).
+load_native_ops()
 
 
 def graph_transform(org_bitnet: nn.Module) -> nn.Module:

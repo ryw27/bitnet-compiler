@@ -12,8 +12,14 @@ execute_process(
   OUTPUT_STRIP_TRAILING_WHITESPACE
   COMMAND_ERROR_IS_FATAL ANY)
 list(APPEND CMAKE_PREFIX_PATH "${TORCH_CMAKE_PREFIX}")
+# TorchConfig's find_library calls also search system paths, so a Homebrew
+# libtorch in /opt/homebrew/lib would shadow the venv's. Search only the venv.
+set(CMAKE_FIND_USE_CMAKE_SYSTEM_PATH OFF)
+set(CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH OFF)
 find_package(Torch REQUIRED)
-find_library(TORCH_PYTHON_LIBRARY torch_python PATHS "${TORCH_INSTALL_PREFIX}/lib" REQUIRED)
+find_library(TORCH_PYTHON_LIBRARY torch_python PATHS "${TORCH_INSTALL_PREFIX}/lib" NO_DEFAULT_PATH REQUIRED)
+unset(CMAKE_FIND_USE_CMAKE_SYSTEM_PATH)
+unset(CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH)
 
 Python_add_library(
   bitnet_ops MODULE WITH_SOABI
