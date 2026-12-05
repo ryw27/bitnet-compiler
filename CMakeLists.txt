@@ -15,13 +15,18 @@ list(APPEND CMAKE_PREFIX_PATH "${TORCH_CMAKE_PREFIX}")
 find_package(Torch REQUIRED)
 find_library(TORCH_PYTHON_LIBRARY torch_python PATHS "${TORCH_INSTALL_PREFIX}/lib" REQUIRED)
 
-Python_add_library(bitnet_ops MODULE WITH_SOABI cpp/src/packer.cpp)
+Python_add_library(
+  bitnet_ops MODULE WITH_SOABI
+  cpp/src/packer.cpp
+  cpp/src/ternary_kernel.cpp
+  cpp/src/quantization.cpp)
 target_include_directories(bitnet_ops PRIVATE cpp/include)
 target_compile_definitions(bitnet_ops PRIVATE TORCH_EXTENSION_NAME=bitnet_ops)
 target_compile_options(bitnet_ops PRIVATE ${TORCH_CXX_FLAGS})
 target_link_libraries(bitnet_ops PRIVATE ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
-set_target_properties(bitnet_ops PROPERTIES BUILD_RPATH "${TORCH_INSTALL_PREFIX}/lib")
-
+set_target_properties(bitnet_ops PROPERTIES
+  BUILD_RPATH "${TORCH_INSTALL_PREFIX}/lib"
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 # --- OpenMP ---
 # Apple clang has no bundled OpenMP runtime; point FindOpenMP at Homebrew's libomp.
 if(APPLE AND NOT DEFINED OpenMP_ROOT)
