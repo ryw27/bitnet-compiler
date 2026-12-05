@@ -70,7 +70,10 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
 
 @torch.library.custom_op("bitnet::bitlinear", mutates_args=())
 def bitlinear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    return torch.ops.bitnet_cpp.ternary_linear(x.float(), weight.float()) * scale
+    result = torch.ops.bitnet_cpp.ternary_linear(
+        x.float().contiguous(), weight.float().contiguous()
+    )
+    return (result * scale.float()).to(dtype=x.dtype)
 
 
 @bitlinear.register_fake
