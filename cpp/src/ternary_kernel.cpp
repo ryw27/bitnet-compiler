@@ -3,6 +3,20 @@
 #include <cmath>
 #include <torch/extension.h>
 
+void projection(int8_t * input, int8_t * weights_t, int8_t * output, int64_t in_width, int64_t in_height, int64_t w_width, int64_t w_height) {
+    int64_t out_width = w_width;
+    int64_t out_height = in_height;
+    for (size_t i = 0; i < out_width; ++i) {
+        for (size_t j = 0; j < out_height; ++j) {
+            int8_t pvalue = 0;
+            for (size_t k = 0; k < in_width; ++k) {
+                pvalue += input[i * in_width + k] * weights_t[k * w_width + j];
+            }
+            output[i * out_width + j] = pvalue;
+        }
+    }
+}
+
 torch::Tensor kernel(const torch::Tensor &activations, const torch::Tensor &weights) {
     TORCH_CHECK(activations.device().is_cpu(), "Device must be CPU");
     TORCH_CHECK(weights.device().is_cpu(), "Device must be CPU");
@@ -19,7 +33,7 @@ torch::Tensor kernel(const torch::Tensor &activations, const torch::Tensor &weig
     const int64_t OUT_COLS = W_COLS;
 
     const float *act_ptr = activations.data_ptr<float>();
-    const float *w_ptr = weights.data_ptr<float>();
+    const int8_t *w_t_ptr = weights.t().data_ptr<int8_t>();
 
     at::Tensor qzd_act = torch::empty({A_ROWS, A_COLS});
     int8_t *qzd_act_ptr = qzd_act.data_ptr<int8_t>();
