@@ -1,7 +1,8 @@
 import torch
-import torch.fx as fx
 import torch.nn as nn
 from torch.export import export
+
+from pathlib import Path
 
 OP_TARGETS = {
     "q_proj",
@@ -48,13 +49,24 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
     gm.recompile()
     return gm
 
+def load_bitnet_ops():
+    library_dir = Path(__file__).resolve().parents[1] / "build"
+    libraries = sorted(library_dir.glob("bitnet_ops*.so"))
+    if not libraries:
+        raise ImportError(
+            f"Native BitNet ops not found in {library_dir}; build with "
+            "`cmake -S . -B build && cmake --build build --target bitnet_ops`"
+        )
+    if len(libraries) > 1:
+        raise ImportError(f"Multiple native BitNet ops found in {library_dir}: {libraries}")
+    torch.ops.load_library(str(libraries[0]))
 
 @torch.library.custom_op("bitnet::bitlinear", mutates_args=())
 def bitlinear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    return torch.ops.bitnet_cpp.ternary_linear(x.float(), weight.float()) * scale
+    result = torch.ops.bitnet_cpp.ternary_linear(x.float(), weight.float())
+    return (result * scale.float()).to(dtype=x.dtype)
 
 
 @bitlinear.register_fake
 def _(x, weight, scale):
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
-
