@@ -9,9 +9,9 @@ float max_abs_matrix_val(const float *matrix, int64_t total_elements) {
         [&](int64_t begin, int64_t end, float init) -> float {
             float intermediate = init;
             for (int64_t i = begin; i < end; ++i) {
-                result = fmax(result, fabs(matrix[i]));
+                intermediate = fmax(result, fabs(matrix[i]));
             }
-            return result;
+            return intermediate;
         },
         [](float a, float b) -> float { return fmax(a, b); });
     return result;
@@ -44,7 +44,7 @@ float quantize_activations(const float *input, int8_t *output, int bits, int64_t
 }
 
 // TODO consider whatever shifts may be needed to account for relulu
-void dequantize_activations(const int8_t *input, float *output, float scale_factor, int64_t height,
+void dequantize_activations(const int32_t*input, float *output, float scale_factor, int64_t height,
                             int64_t width) {
     size_t total_elements = height * width;
     at::parallel_for(0, total_elements, bitnet::grain_size(total_elements), [&](int64_t begin, int64_t end) {
