@@ -1,56 +1,56 @@
 #include "quantization.h"
-#include "ternary_kernel.h"
+
+#include <ATen/Parallel.h>
+#include <algorithm>
 #include <cmath>
 
 namespace quant {
-float max_abs_matrix_val(const float *matrix, int64_t total_elements) {
-    float result = at::parallel_reduce(
-        0, total_elements, bitnet::grain_size(total_elements), 0.0f,
-        [&](int64_t begin, int64_t end, float init) -> float {
-            float intermediate = init;
-            for (int64_t i = begin; i < end; ++i) {
-                intermediate = fmax(result, fabs(matrix[i]));
+namespace {
+
+constexpr float kMinAbs = 1e-5f; // ActQuant: .clamp_(min=1e-5), avoids dividing by zero
+constexpr float kQMax = 127.0f;  // int8 range
+constexpr float kQMin = -128.0f;
+
+// Largest |x| in one row. Runs on a single thread, so there is no shared state.
+float row_max_abs(const float *x, int64_t n) {
+    float m = 0.0f;
+    for (int64_t i = 0; i < n; ++i) {
+        m = std::max(m, std::abs(x[i]));
+    }
+    return m;
+}
+
+} // namespace
+
+void quantize_activations(const float *in, int8_t *out, float *inv_scale, int64_t rows,
+                          int64_t cols) {
+    // Each task gets whole rows: every row is independent, so threads never share data.
+    at::parallel_for(0, rows, /*grain_size=*/1, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            const float *x = in + r * cols;
+            int8_t *q = out + r * cols;
+            // Written as 127 * (1 / max) rather than 127 / max: PyTorch evaluates ActQuant's
+            // `127 / tensor` that way, and the two can differ in the last bit.
+            const float s = kQMax * (1.0f / std::max(row_max_abs(x, cols), kMinAbs));
+            for (int64_t c = 0; c < cols; ++c) {
+                // nearbyint rounds halves to even (default rounding mode), like torch.round
+                q[c] = static_cast<int8_t>(std::clamp(std::nearbyint(x[c] * s), kQMin, kQMax));
             }
-            return intermediate;
-        },
-        [](float a, float b) -> float { return fmax(a, b); });
-    return result;
-}
-
-void clip(const float *input, int8_t *output, float inverse_scale, int64_t matrix_size, float upper,
-          float lower) {
-    // TODO Determine Grain Size dynammically depending on input and workload
-    at::parallel_for(0, matrix_size, bitnet::grain_size(matrix_size), [&](int64_t begin, int64_t end) {
-        for (int64_t i = begin; i < end; ++i) {
-            float elt = *(input + i);
-            float scaled = std::nearbyint(elt * inverse_scale);
-            output[i] = static_cast<int8_t>(fmax(lower, fmin(upper, scaled)));
+            inv_scale[r] = s;
         }
     });
 }
 
-// TODO Wonder if quantize into int16_t or int32_t would be better than 8-bit
-// integers
-float quantize_activations(const float *input, int8_t *output, int bits, int64_t height,
-                           int64_t width) {
-    // * int8 [-128, 127]
-    size_t total_elements = height * width;
-    float upper = (1 << (bits - 1)) - 1;
-    float lower = -upper - 1;
-    float gamma = fmax(max_abs_matrix_val(input, height * width), 0.00001);
-    float inverse_scale_factor = upper / gamma;
-    clip(input, output, inverse_scale_factor, total_elements, upper, lower);
-    return inverse_scale_factor;
-}
-
-// TODO consider whatever shifts may be needed to account for relulu
-void dequantize_activations(const int8_t *input, float *output, float scale_factor, int64_t height,
-                            int64_t width) {
-    size_t total_elements = height * width;
-    at::parallel_for(0, total_elements, bitnet::grain_size(total_elements), [&](int64_t begin, int64_t end) {
-        for (int64_t i = begin; i < end; ++i) {
-            output[i] = input[i] * scale_factor;
+void dequantize_activations(const int8_t *in, const float *inv_scale, float *out, int64_t rows,
+                            int64_t cols) {
+    at::parallel_for(0, rows, /*grain_size=*/1, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            const float s = inv_scale[r];
+            for (int64_t c = 0; c < cols; ++c) {
+                out[r * cols + c] = static_cast<float>(in[r * cols + c]) / s;
+            }
         }
     });
 }
+
 } // namespace quant

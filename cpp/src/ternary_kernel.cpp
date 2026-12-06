@@ -55,16 +55,20 @@ torch::Tensor kernel(const torch::Tensor& activations, const torch::Tensor& weig
     const float* act_ptr = activations.data_ptr<float>();
     const int8_t* w_t_ptr = weights.t().data_ptr<int8_t>();
 
-    at::Tensor qzd_act = torch::empty({A_ROWS, A_COLS});
+    at::Tensor qzd_act = torch::empty({A_ROWS, A_COLS}, torch::kInt8);
     int8_t* qzd_act_ptr = qzd_act.data_ptr<int8_t>();
+    at::Tensor inv_scale = torch::empty({A_ROWS}, torch::kFloat); // one scale per token
+    float* inv_scale_ptr = inv_scale.data_ptr<float>();
 
-    at::Tensor out = torch::empty({A_ROWS, OUT_COLS});
+    quant::quantize_activations(act_ptr, qzd_act_ptr, inv_scale_ptr, A_ROWS, A_COLS);
+
+    // TODO: replace this quantize -> dequantize round trip with projection(), producing
+    // (A_ROWS, OUT_COLS) scaled by weight_scale / inv_scale[row]. Until then the output has
+    // the input's shape: writing A_ROWS x A_COLS values into an (A_ROWS, OUT_COLS) buffer
+    // would overflow it whenever OUT_COLS < A_COLS.
+    at::Tensor out = torch::empty({A_ROWS, A_COLS}, torch::kFloat);
     float* out_ptr = out.data_ptr<float>();
+    quant::dequantize_activations(qzd_act_ptr, inv_scale_ptr, out_ptr, A_ROWS, A_COLS);
 
-    float scale_factor = quant::quantize_activations(act_ptr, qzd_act_ptr, 8, A_ROWS, A_COLS);
-    quant::dequantize_activations(qzd_act_ptr, out_ptr, scale_factor, A_ROWS, A_COLS);
-
-    std::vector<int64_t> out_shape = activations.sizes().vec();
-    out_shape.back() = OUT_COLS;
-    return out.view(out_shape);
+    return out.view(activations.sizes());
 }
