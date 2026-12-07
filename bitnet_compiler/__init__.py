@@ -61,7 +61,7 @@ def main(debug: bool) -> None:
     logger.info("=============== Starting New Run ===============")
 
     # Load cpp files
-    load_bitnet_ops()
+    # load_bitnet_ops()
 
     # Eval() to switch to inference mode
     model = AutoModel.from_pretrained(MODEL_DIR).eval()
@@ -72,8 +72,7 @@ def main(debug: bool) -> None:
     # Pack weights
     weights_file = MODEL_DIR / "model.safetensors"
     with safe_open(str(weights_file), framework="pt", device="cpu") as weights:
-        print("TODO: Pack weights")
-        print(weights.keys()[0])
+        logger.info("TODO: Pack weights")
     #     for layer in weights.keys():
     #         # Pack projection weights
     #         tensor = weights.get_tensor(layer)
