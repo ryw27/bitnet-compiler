@@ -70,10 +70,10 @@ def main(debug: bool) -> None:
     model = bitlinear.graph_transform(model)
 
     # Pack weights
-    weights_file = MODEL_DIR / "model.safetensors"
-    with safe_open(str(weights_file), framework="pt", device="cpu") as weights:
-        logger.info("TODO: Pack weights")
-    #     for layer in weights.keys():
+    # weights_file = MODEL_DIR / "model.safetensors"
+    # with safe_open(str(weights_file), framework="pt", device="cpu") as weights:
+    #     logger.info("TODO: Pack weights")
+    #     for layer in weights:
     #         # Pack projection weights
     #         tensor = weights.get_tensor(layer)
     #         if "proj" in layer:

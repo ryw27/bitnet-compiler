@@ -37,8 +37,8 @@ def show_node(node):
 
 @torch.library.custom_op("bitnet::bitlinear", mutates_args=())
 def bitlinear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Register our custom op loaded with PyTorch"""
-    result = torch.ops.bitnet_cpp.ternary_linear(x.float(), weight.float())
+    """Register custom kernel"""
+    result = torch.ops.bitnet_cpp.kernel(x.float(), weight.float())
     return (result * scale.float()).to(dtype=x.dtype)
 
 
@@ -66,14 +66,18 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
 
         # Include scaling nodes after projection
         mul_node: fx.Node = node.next
-        mul_node_user: fx.Node = mul_node.next
+        if not (mul_node.op == "call_function" and mul_node.target is torch.ops.aten.mul.Tensor):
+            logger.error('"Mul" operation not found in graph loop')
+            continue
 
+        weight = node.args[1]
+        scale = mul_node.args[1]
         # Trace the quantization back to its source, no need to delete since eliminate_dead_code will handle those deletions, the quant is a separate component in the graph now
         raw_input = find_fake_quant_input(node)
         with gm.graph.inserting_before(mul_node):
             new_node = gm.graph.call_function(
-                torch.ops.bitnet_cpp.ternary_linear.default,
-                args=(raw_input, mul_node, mul_node_user),
+                torch.ops.bitnet.bitlinear.default,
+                args=(raw_input, weight, scale),
             )
 
         mul_node.replace_all_uses_with(new_node)
