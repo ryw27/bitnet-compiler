@@ -14,3 +14,5 @@ __pycache__/
 
 # miscellaneous
 notes/
+
+ __cmake_systeminformation/
