@@ -57,6 +57,7 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
         org_bitnet, args=(dummy_input_ids,), kwargs={"use_cache": False}
     )
     gm = exported.graph_module
+    replaced = 0
 
     for node in gm.graph.nodes:
         if node.op != "call_function" or node.target is not torch.ops.aten.linear.default:
@@ -67,7 +68,10 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
         # Include scaling nodes after projection
         mul_node: fx.Node = node.next
         if not (mul_node.op == "call_function" and mul_node.target is torch.ops.aten.mul.Tensor):
-            logger.error('"Mul" operation not found in graph loop')
+            logger.error(
+                'Expected aten.mul after projection "{}"; skipping rewrite',
+                get_higher_op(node),
+            )
             continue
 
         weight = node.args[1]
@@ -83,11 +87,12 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
         mul_node.replace_all_uses_with(new_node)
         gm.graph.erase_node(mul_node)
         gm.graph.erase_node(node)
+        replaced += 1
 
-    logger.info("Recompiling new graph")
     gm.graph.eliminate_dead_code()
     gm.graph.lint()
     gm.recompile()
+    logger.info("Replaced {} projections with bitnet.bitlinear", replaced)
     return gm
 
 

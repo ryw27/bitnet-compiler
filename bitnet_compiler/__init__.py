@@ -1,5 +1,6 @@
-"""BitNet compiler CLI entry point."""
+"""BitNet compiler CLI"""
 
+import os
 import sys
 import sysconfig
 from pathlib import Path
@@ -12,6 +13,8 @@ from transformers import AutoModel
 
 import bitnet_compiler.bitlinear as bitlinear
 
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "0")
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 MODEL_DIR = REPO_ROOT / "models" / "bitnet-b1.58-2B-4T/"
@@ -23,11 +26,6 @@ LOG_FORMAT = "<green>{time:YYYY-MM-DD HH:mm}</> <level>{level:<7}</> {message}"
 
 def setup_logging(debug: bool) -> None:
     """Configure loguru for stderr and a per-run log under logs/."""
-    # log_dir = user_log_dir("bitnet_compiler", ensure_exists=True)
-    # log_file_path = os.path.join(
-    #     log_dir, f"bitnet_compiler_{datetime.now().strftime('%Y-%m-%d')}.log"
-    # )
-
     LOG_DIR.mkdir(exist_ok=True)
     latest = LOG_DIR / "latest.log"
     if latest.exists():
@@ -49,7 +47,6 @@ def load_bitnet_ops() -> None:
         )
 
     torch.ops.load_library(str(lib))
-
     logger.info("Loaded BitNet ops from {}", lib)
 
 
@@ -60,23 +57,22 @@ def main(debug: bool) -> None:
     setup_logging(debug)
     logger.info("=============== Starting New Run ===============")
 
-    # Load cpp files
     load_bitnet_ops()
 
-    # Eval() to switch to inference mode
-    model = AutoModel.from_pretrained(MODEL_DIR).eval()
+    logger.info("Loading model from {}", MODEL_DIR)
+    model = AutoModel.from_pretrained(MODEL_DIR, device_map="cpu").eval()
 
-    # Run graph transformations
+    logger.info("Running graph transform")
     model = bitlinear.graph_transform(model)
 
-    # Pack weights
-    # weights_file = MODEL_DIR / "model.safetensors"
-    # with safe_open(str(weights_file), framework="pt", device="cpu") as weights:
-    #     logger.info("TODO: Pack weights")
-    #     for layer in weights:
-    #         # Pack projection weights
-    #         tensor = weights.get_tensor(layer)
-    #         if "proj" in layer:
-    #             packer.pack_ternary(tensor)
-    #         else:
-    #             packer.pack_norm(tensor)
+    weights_file = MODEL_DIR / "model.safetensors"
+    logger.info("Packing projection weights from {}", weights_file)
+    with safe_open(str(weights_file), framework="pt", device="cpu") as weights:
+        packed = 0
+        for name in weights.keys():
+            if "proj" not in name or not name.endswith(".weight"):
+                continue
+            tensor = weights.get_tensor(name)
+            _ = torch.ops.bitnet_cpp.pack_weights(tensor)
+            packed += 1
+        logger.info("Packed {} projection weights via bitnet_cpp.pack_weights", packed)
