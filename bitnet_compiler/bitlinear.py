@@ -48,6 +48,26 @@ def _(x, weight, scale):
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
 
+def pack_projection_weights(model: nn.Module) -> int:
+    """Go through all model parameters that we want to edit and repoint them to our custom packed weights"""
+    packed = 0
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "proj" not in name:
+                continue
+            # Get the packed tensor using our packer
+            out = torch.ops.bitnet_cpp.pack_weights(param)
+            if out.shape != param.shape or out.dtype != param.dtype:
+                raise RuntimeError(
+                    f"Packer failed on {name}, got {tuple(out.shape)} {out.dtype}\nexpected {tuple(param.shape)}, {param.dtype}"
+                )
+            # Repoint the param to our packed weights
+            param.copy_(out)
+            packed += 1
+    logger.info("Packed {} projection weights via bitnet_cpp.pack_weights", packed)
+    return packed
+
+
 def graph_transform(org_bitnet: nn.Module) -> nn.Module:
     """Transform the model graph by replacing quant and projections with our custom op"""
 
@@ -68,10 +88,7 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
         # Include scaling nodes after projection
         mul_node: fx.Node = node.next
         if not (mul_node.op == "call_function" and mul_node.target is torch.ops.aten.mul.Tensor):
-            logger.error(
-                'Expected aten.mul after projection "{}"; skipping rewrite',
-                get_higher_op(node),
-            )
+            logger.error('Expected aten.mul after projection "{}"', node)
             continue
 
         weight = node.args[1]

@@ -8,11 +8,11 @@ from pathlib import Path
 import click
 import torch
 from loguru import logger
-from safetensors import safe_open
 from transformers import AutoModel
 
 import bitnet_compiler.bitlinear as bitlinear
 
+# Disable Triton warning
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "0")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -62,17 +62,8 @@ def main(debug: bool) -> None:
     logger.info("Loading model from {}", MODEL_DIR)
     model = AutoModel.from_pretrained(MODEL_DIR, device_map="cpu").eval()
 
+    logger.info("Packing projection weights on loaded model")
+    bitlinear.pack_projection_weights(model)
+
     logger.info("Running graph transform")
     model = bitlinear.graph_transform(model)
-
-    weights_file = MODEL_DIR / "model.safetensors"
-    logger.info("Packing projection weights from {}", weights_file)
-    with safe_open(str(weights_file), framework="pt", device="cpu") as weights:
-        packed = 0
-        for name in weights.keys():
-            if "proj" not in name or not name.endswith(".weight"):
-                continue
-            tensor = weights.get_tensor(name)
-            _ = torch.ops.bitnet_cpp.pack_weights(tensor)
-            packed += 1
-        logger.info("Packed {} projection weights via bitnet_cpp.pack_weights", packed)
