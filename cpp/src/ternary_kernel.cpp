@@ -74,5 +74,5 @@ torch::Tensor kernel(const torch::Tensor& activations, const torch::Tensor& weig
     return out.view(out_shape).to(activations.scalar_type());
 }
 
-TORCH_LIBRARY(bitnet_cpp, m) { m.def("ternary_linear(Tensor x, Tensor w) -> Tensor"); }
-TORCH_LIBRARY_IMPL(bitnet_cpp, CPU, m) { m.impl("ternary_linear", &kernel); }
+TORCH_LIBRARY(bitnet_cpp, m) { m.def("kernel(Tensor activations, Tensor weights) -> Tensor"); }
+TORCH_LIBRARY_IMPL(bitnet_cpp, CPU, m) { m.impl("kernel", &kernel); }
