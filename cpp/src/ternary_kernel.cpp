@@ -59,15 +59,17 @@ torch::Tensor kernel(const torch::Tensor& activations, const torch::Tensor& weig
     const at::Tensor float_activations = activations.to(torch::kFloat);
 
     at::Tensor quantized = torch::empty({rows, cols}, torch::kInt8);
+    at::Tensor inv_scale = torch::empty({rows}, torch::kFloat); // one scale per token
     at::Tensor product = torch::empty({rows, out_cols}, torch::kInt32);
     at::Tensor out = torch::empty({rows, out_cols}, torch::kFloat);
 
-    const float inverse_scale = quant::quantize_activations(
-        float_activations.data_ptr<float>(), quantized.data_ptr<int8_t>(), 8, rows, cols);
+    quant::quantize_activations(float_activations.data_ptr<float>(), quantized.data_ptr<int8_t>(),
+                                inv_scale.data_ptr<float>(), rows, cols);
     projection(quantized.data_ptr<int8_t>(), weights.data_ptr<int8_t>(),
                product.data_ptr<int32_t>(), rows, cols, cols, out_cols);
-    quant::dequantize_activations(product.data_ptr<int32_t>(), out.data_ptr<float>(),
-                                  1.0F / inverse_scale, rows, out_cols);
+    // Row r of the product comes from token r, so it is scaled by that token's inv_scale.
+    quant::dequantize_activations(product.data_ptr<int32_t>(), inv_scale.data_ptr<float>(),
+                                  out.data_ptr<float>(), rows, out_cols);
 
     return out.view(out_shape).to(activations.scalar_type());
 }
