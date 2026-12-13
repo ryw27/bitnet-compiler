@@ -1,8 +1,8 @@
 #include "ternary_kernel.h"
 #include "quantization.h"
-#include <stdexcept>
 #include <cmath>
 #include <torch/extension.h>
+#include <torch/library.h>
 
 void projection(const int8_t* input, const int8_t* weights, int32_t* output, int64_t in_height,
                 int64_t in_width, int64_t w_height, int64_t w_width) {
@@ -34,34 +34,45 @@ void projection(const int8_t* input, const int8_t* weights, int32_t* output, int
 torch::Tensor kernel(const torch::Tensor& activations, const torch::Tensor& weights) {
     TORCH_CHECK(activations.device().is_cpu(), "Device must be CPU");
     TORCH_CHECK(weights.device().is_cpu(), "Device must be CPU");
-    TORCH_CHECK(activations.is_contiguous());
-    TORCH_CHECK(weights.is_contiguous());
-    TORCH_CHECK(activations.dim() >= 2, "Activations must be 2D or 3D");
+    TORCH_CHECK(activations.is_contiguous(), "Activations must be contiguous");
+    TORCH_CHECK(weights.is_contiguous(), "Weights must be contiguous");
+    TORCH_CHECK(activations.dim() >= 2, "Activations must have at least 2 dimensions");
     TORCH_CHECK(weights.dim() == 2, "Weights must be 2D");
+    TORCH_CHECK(activations.scalar_type() == torch::kFloat &&
+                    weights.scalar_type() == torch::kFloat,
+                "float32 only");
 
-    const int64_t A_COLS = activations.size(-1);
-    const int64_t A_ROWS = activations.numel() / A_COLS;
+    const int64_t cols = activations.size(-1);
+    TORCH_CHECK(weights.size(1) == cols, "in_features mismatch");
 
-    const int64_t W_COLS = weights.size(0);
-    const int64_t W_ROWS = weights.size(1);
-    const int64_t OUT_COLS = W_COLS;
+    if (cols == 0 || activations.numel() == 0) {
+        return at::matmul(activations, weights.transpose(0, 1));
+    }
 
-    const float* act_ptr = activations.data_ptr<float>();
-    const int8_t* w_ptr = weights.data_ptr<int8_t>();
+    const int64_t rows = activations.numel() / cols;
+    const int64_t out_cols = weights.size(0);
 
-    at::Tensor qzd_act = torch::empty({A_ROWS, A_COLS});
-    int8_t* qzd_act_ptr = qzd_act.data_ptr<int8_t>();
+    // projection() only handles -1/0/1 and would silently skip anything else.
+    const at::Tensor ternary_weights = weights.to(torch::kInt8);
+    TORCH_CHECK(ternary_weights.abs().le(1).all().item<bool>() &&
+                    ternary_weights.to(torch::kFloat).equal(weights),
+                "Weights must be ternary (-1, 0, 1)");
 
-    at::Tensor mat_product = torch::empty({A_ROWS, W_COLS});
-    at::Tensor out = torch::empty({A_ROWS, OUT_COLS});
-    float* out_ptr = out.data_ptr<float>();
-    int32_t* mat_product_ptr = mat_product.data_ptr<int32_t>();
+    at::Tensor quantized = torch::empty({rows, cols}, torch::kInt8);
+    at::Tensor product = torch::empty({rows, out_cols}, torch::kInt32);
+    at::Tensor out = torch::empty({rows, out_cols}, torch::kFloat);
 
-    float scale_factor = quant::quantize_activations(act_ptr, qzd_act_ptr, 8, A_ROWS, A_COLS);
-    projection(qzd_act_ptr, w_ptr, mat_product_ptr, A_ROWS, A_COLS, W_ROWS, W_COLS);
-    quant::dequantize_activations(, out_ptr, scale_factor, A_ROWS, A_COLS);
+    const float inverse_scale = quant::quantize_activations(
+        activations.data_ptr<float>(), quantized.data_ptr<int8_t>(), 8, rows, cols);
+    projection(quantized.data_ptr<int8_t>(), ternary_weights.data_ptr<int8_t>(),
+               product.data_ptr<int32_t>(), rows, cols, cols, out_cols);
+    quant::dequantize_activations(product.data_ptr<int32_t>(), out.data_ptr<float>(),
+                                  1.0F / inverse_scale, rows, out_cols);
 
     std::vector<int64_t> out_shape = activations.sizes().vec();
-    out_shape.back() = OUT_COLS;
+    out_shape.back() = out_cols;
     return out.view(out_shape);
 }
+
+TORCH_LIBRARY(bitnet_cpp, m) { m.def("ternary_linear(Tensor x, Tensor w) -> Tensor"); }
+TORCH_LIBRARY_IMPL(bitnet_cpp, CPU, m) { m.impl("ternary_linear", &kernel); }
