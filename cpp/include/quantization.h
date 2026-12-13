@@ -13,10 +13,16 @@ namespace quant {
 void quantize_activations(const float *in, int8_t *out, float *inv_scale, int64_t rows,
                           int64_t cols);
 
-// Undo quantize_activations: out[r, c] = in[r, c] / inv_scale[r].
-// Equal to ActQuant's output bit for bit. Used for testing; the kernel instead applies
-// the scale once to each accumulated output.
-void dequantize_activations(const int8_t *in, const float *inv_scale, float *out, int64_t rows,
+// Scale integer values back to floats, one scale per row: out[r, c] = in[r, c] / inv_scale[r].
+//
+//   in:        rows x cols int32, row-major. Either quantized activations (cols = K), or the
+//              int32 product of projection() (cols = N): row r of the product comes from
+//              token r, so the same per-token inv_scale applies.
+//   inv_scale: rows floats, from quantize_activations
+//   out:       rows x cols floats, row-major
+//
+// On quantized activations this equals ActQuant's output bit for bit.
+void dequantize_activations(const int32_t *in, const float *inv_scale, float *out, int64_t rows,
                             int64_t cols);
 
 } // namespace quant

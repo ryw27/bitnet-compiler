@@ -41,7 +41,7 @@ void quantize_activations(const float *in, int8_t *out, float *inv_scale, int64_
     });
 }
 
-void dequantize_activations(const int8_t *in, const float *inv_scale, float *out, int64_t rows,
+void dequantize_activations(const int32_t *in, const float *inv_scale, float *out, int64_t rows,
                             int64_t cols) {
     at::parallel_for(0, rows, /*grain_size=*/1, [&](int64_t r0, int64_t r1) {
         for (int64_t r = r0; r < r1; ++r) {
