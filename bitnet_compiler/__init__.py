@@ -61,7 +61,7 @@ def main(debug: bool) -> None:
     logger.info("=============== Starting New Run ===============")
 
     # Load cpp files
-    # load_bitnet_ops()
+    load_bitnet_ops()
 
     # Eval() to switch to inference mode
     model = AutoModel.from_pretrained(MODEL_DIR).eval()

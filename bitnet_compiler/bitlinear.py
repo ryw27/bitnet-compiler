@@ -26,12 +26,65 @@ QUANT_OP_ORDER: list = [
 
 
 def show_node(node):
+    """Show node helper"""
     val = node.meta.get("val")
     print(
         f"{node.name:14s} \n  op={node.op:13s} \n  target={str(node.target):28s} "
         f"\n  shape={getattr(val, 'shape', None)} \n  dtype={getattr(val, 'dtype', None)} "
         f"\n  args={node.args}\n\n"
     )
+
+
+@torch.library.custom_op("bitnet::bitlinear", mutates_args=())
+def bitlinear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Register our custom op loaded with PyTorch"""
+    result = torch.ops.bitnet_cpp.ternary_linear(x.float(), weight.float())
+    return (result * scale.float()).to(dtype=x.dtype)
+
+
+@bitlinear.register_fake
+def _(x, weight, scale):
+    """Fake op"""
+    return x.new_empty((*x.shape[:-1], weight.shape[0]))
+
+
+def graph_transform(org_bitnet: nn.Module) -> nn.Module:
+    """Transform the model graph by replacing quant and projections with our custom op"""
+
+    # Export the model graph with torch.export()
+    dummy_input_ids = torch.randint(0, VOCAB_SIZE, (1, 128), dtype=torch.long)
+    exported: export.ExportedProgram = export.export(
+        org_bitnet, args=(dummy_input_ids,), kwargs={"use_cache": False}
+    )
+    gm = exported.graph_module
+
+    for node in gm.graph.nodes:
+        if node.op != "call_function" or node.target is not torch.ops.aten.linear.default:
+            continue
+        if get_higher_op(node) is None or get_higher_op(node) not in OP_TARGETS:
+            continue
+
+        # Include scaling nodes after projection
+        mul_node: fx.Node = node.next
+        mul_node_user: fx.Node = mul_node.next
+
+        # Trace the quantization back to its source, no need to delete since eliminate_dead_code will handle those deletions, the quant is a separate component in the graph now
+        raw_input = find_fake_quant_input(node)
+        with gm.graph.inserting_before(mul_node):
+            new_node = gm.graph.call_function(
+                torch.ops.bitnet_cpp.ternary_linear.default,
+                args=(raw_input, mul_node, mul_node_user),
+            )
+
+        mul_node.replace_all_uses_with(new_node)
+        gm.graph.erase_node(mul_node)
+        gm.graph.erase_node(node)
+
+    logger.info("Recompiling new graph")
+    gm.graph.eliminate_dead_code()
+    gm.graph.lint()
+    gm.recompile()
+    return gm
 
 
 def get_higher_op(node: fx.Node) -> str | None:
@@ -117,41 +170,3 @@ def find_fake_quant_input(node: fx.Node) -> fx.Node:
 
     # Return the initial mul node right before HF fake quant
     return cur_node
-
-
-def graph_transform(org_bitnet: nn.Module) -> nn.Module:
-    """Primary graph transform entry point"""
-    dummy_input_ids = torch.randint(0, VOCAB_SIZE, (1, 128), dtype=torch.long)
-
-    exported: export.ExportedProgram = export.export(
-        org_bitnet, args=(dummy_input_ids,), kwargs={"use_cache": False}
-    )
-
-    gm = exported.graph_module
-
-    for node in gm.graph.nodes:
-        if node.op != "call_function" or node.target is not torch.ops.aten.linear.default:
-            continue
-        if get_higher_op(node) is None or get_higher_op(node) not in OP_TARGETS:
-            continue
-
-        # Trace the quantization back to its source
-        raw_input = find_fake_quant_input(node)
-        # Find the scale node after projection and do that too
-
-    logger.info("Recompiling new graph")
-    gm.graph.eliminate_dead_code()
-    gm.graph.lint()
-    gm.recompile()
-    return gm
-
-
-@torch.library.custom_op("bitnet::bitlinear", mutates_args=())
-def bitlinear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    result = torch.ops.bitnet_cpp.ternary_linear(x.float(), weight.float())
-    return (result * scale.float()).to(dtype=x.dtype)
-
-
-@bitlinear.register_fake
-def _(x, weight, scale):
-    return x.new_empty((*x.shape[:-1], weight.shape[0]))
