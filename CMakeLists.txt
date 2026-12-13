@@ -17,8 +17,14 @@ execute_process(
   OUTPUT_STRIP_TRAILING_WHITESPACE
   COMMAND_ERROR_IS_FATAL ANY)
 list(APPEND CMAKE_PREFIX_PATH "${TORCH_CMAKE_PREFIX}")
+# TorchConfig's find_library calls also search system paths, so a Homebrew
+# libtorch in /opt/homebrew/lib would shadow the venv's. Search only the venv.
+set(CMAKE_FIND_USE_CMAKE_SYSTEM_PATH OFF)
+set(CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH OFF)
 find_package(Torch REQUIRED)
 find_library(TORCH_PYTHON_LIBRARY torch_python PATHS "${TORCH_INSTALL_PREFIX}/lib" NO_DEFAULT_PATH REQUIRED)
+unset(CMAKE_FIND_USE_CMAKE_SYSTEM_PATH)
+unset(CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH)
 
 # Compile listed.cpp files into a .so for the python executables
 Python_add_library(bitnet_ops MODULE WITH_SOABI 
@@ -35,7 +41,7 @@ set_target_properties(bitnet_ops PROPERTIES
   BUILD_RPATH "${TORCH_INSTALL_PREFIX}/lib"
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
-# OpenMP: Apple needs Homebrew libomp
+# OpenMP: Apple needs Homebrew libomp for its headers
 if(APPLE AND NOT DEFINED OpenMP_ROOT)
   execute_process(
     COMMAND brew --prefix libomp
@@ -43,5 +49,15 @@ if(APPLE AND NOT DEFINED OpenMP_ROOT)
     OUTPUT_STRIP_TRAILING_WHITESPACE
     ERROR_QUIET)
 endif()
+# Link the libomp bundled with PyTorch: loading Homebrew's copy as well aborts with OMP Error #15.
+if(APPLE)
+  set(OpenMP_libomp_LIBRARY "${TORCH_INSTALL_PREFIX}/lib/libomp.dylib" CACHE FILEPATH "" FORCE)
+endif()
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 target_link_libraries(bitnet_ops PRIVATE OpenMP::OpenMP_CXX)
+if(APPLE)
+  # PyTorch's libomp records a build-machine path as its install name; find it through our rpath.
+  add_custom_command(TARGET bitnet_ops POST_BUILD
+    COMMAND install_name_tool -change /opt/llvm-openmp/lib/libomp.dylib @rpath/libomp.dylib
+            "$<TARGET_FILE:bitnet_ops>")
+endif()
