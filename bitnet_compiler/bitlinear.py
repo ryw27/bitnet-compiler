@@ -1,193 +1,198 @@
-import types
-from dataclasses import dataclass
-
 import torch
-import torch.nn.functional as F
-from transformers.integrations.bitnet import ActQuant, AutoBitLinear
+import torch.export as export
+import torch.fx as fx
+import torch.nn as nn
+from loguru import logger
 
-DTYPE = torch.bfloat16
-# Length of the example input used for tracing. Must be at least 2, or export may fix the
-# sequence length instead of keeping it dynamic.
-EXAMPLE_LENGTH = 8
+VOCAB_SIZE = 128256
+OP_TARGETS = {
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+}
+QUANT_OP_ORDER: list = [
+    ("To", torch.ops.aten.to.dtype),
+    ("Div", torch.ops.aten.div.Tensor),
+    ("Clamp", torch.ops.aten.clamp.default),
+    ("Round", torch.ops.aten.round.default),
+    ("Mul", torch.ops.aten.mul.Tensor),
+    ("To", torch.ops.aten.to.dtype),
+    ("Mul", torch.ops.aten.mul.Tensor),
+]
 
 
-class FrontendError(Exception):
-    pass
-
-
-def synthetic_prompt(bos: int, length: int) -> list[int]:
-    """BOS followed by consecutive token IDs from 1000. The values don't matter, only the length."""
-    return [bos] + list(range(1000, 1000 + length - 1))
+def show_node(node):
+    """Show node helper"""
+    val = node.meta.get("val")
+    print(
+        f"{node.name:14s} \n  op={node.op:13s} \n  target={str(node.target):28s} "
+        f"\n  shape={getattr(val, 'shape', None)} \n  dtype={getattr(val, 'dtype', None)} "
+        f"\n  args={node.args}\n\n"
+    )
 
 
 @torch.library.custom_op("bitnet::bitlinear", mutates_args=())
 def bitlinear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Near one-to-one implementation of AutoBitLinear.forward."""
-    return F.linear(ActQuant.apply(x), weight) * scale
+    """Register custom kernel"""
+    result = torch.ops.bitnet_cpp.kernel(x.float(), weight.float())
+    return (result * scale.float()).to(dtype=x.dtype)
 
 
 @bitlinear.register_fake
 def _(x, weight, scale):
+    """Fake op"""
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
 
-def _bitlinear_forward(self, input):
-    return torch.ops.bitnet.bitlinear(input, self.weight, self.weight_scale)
+def pack_projection_weights(model: nn.Module) -> int:
+    """Go through all model parameters that we want to edit and repoint them to our custom packed weights"""
+    packed = 0
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "proj" not in name:
+                continue
+            # Get the packed tensor using our packer
+            out = torch.ops.bitnet_cpp.pack_weights(param)
+            if out.shape != param.shape or out.dtype != param.dtype:
+                raise RuntimeError(
+                    f"Packer failed on {name}, got {tuple(out.shape)} {out.dtype}\nexpected {tuple(param.shape)}, {param.dtype}"
+                )
+            # Repoint the param to our packed weights
+            param.copy_(out)
+            packed += 1
+    logger.info("Packed {} projection weights via bitnet_cpp.pack_weights", packed)
+    return packed
 
 
-def swap_bitlinear(model) -> int:
-    """Route every AutoBitLinear through bitnet::bitlinear. Returns the number swapped.
+def graph_transform(org_bitnet: nn.Module) -> nn.Module:
+    """Transform the model graph by replacing quant and projections with our custom op"""
 
-    Modifies the model in place. All layers are checked before any are changed.
-    The checks are preconditions of the swap, not validation: the op only
-    supports layers without a bias, rms_norm or online quantization.
-    """
-    layers = [(name, m) for name, m in model.named_modules() if isinstance(m, AutoBitLinear)]
+    # Export the model graph with torch.export()
+    dummy_input_ids = torch.randint(0, VOCAB_SIZE, (1, 128), dtype=torch.long)
+    exported: export.ExportedProgram = export.export(
+        org_bitnet, args=(dummy_input_ids,), kwargs={"use_cache": False}
+    )
+    gm = exported.graph_module
+    replaced = 0
 
-    for name, m in layers:
-        if m.bias is not None:
-            raise FrontendError(f"{name} has a bias, which bitnet::bitlinear does not support")
-        if m.rms_norm is not None:
-            raise FrontendError(f"{name} has an rms_norm, which bitnet::bitlinear does not support")
-        if m.online_quant:
-            raise FrontendError(
-                f"{name} uses online_quant, which bitnet::bitlinear does not support"
+    for node in gm.graph.nodes:
+        if node.op != "call_function" or node.target is not torch.ops.aten.linear.default:
+            continue
+        if get_higher_op(node) is None or get_higher_op(node) not in OP_TARGETS:
+            continue
+
+        # Include scaling nodes after projection
+        mul_node: fx.Node = node.next
+        if not (mul_node.op == "call_function" and mul_node.target is torch.ops.aten.mul.Tensor):
+            logger.error('Expected aten.mul after projection "{}"', node)
+            continue
+
+        weight = node.args[1]
+        scale = mul_node.args[1]
+        # Trace the quantization back to its source, no need to delete since eliminate_dead_code will handle those deletions, the quant is a separate component in the graph now
+        raw_input = find_fake_quant_input(node)
+        with gm.graph.inserting_before(mul_node):
+            new_node = gm.graph.call_function(
+                torch.ops.bitnet.bitlinear.default,
+                args=(raw_input, weight, scale),
             )
 
-    for _, m in layers:
-        m.forward = types.MethodType(_bitlinear_forward, m)
-    return len(layers)
+        mul_node.replace_all_uses_with(new_node)
+        gm.graph.erase_node(mul_node)
+        gm.graph.erase_node(node)
+        replaced += 1
+
+    gm.graph.eliminate_dead_code()
+    gm.graph.lint()
+    gm.recompile()
+    logger.info("Replaced {} projections with bitnet.bitlinear", replaced)
+    return gm
 
 
-class LogitsOnly(torch.nn.Module):
-    """Gives export two tensor inputs and one tensor output: the logits."""
-
-    def __init__(self, model):
-        super().__init__()
-        self.model = model
-
-    def forward(self, input_ids, attention_mask):
-        return self.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            use_cache=False,
-            return_dict=False,
-        )[0]
+def get_higher_op(node: fx.Node) -> str | None:
+    """Get operation name"""
+    stack = node.meta.get("nn_module_stack")
+    last = next(iter(reversed(stack.values())))
+    return last[0].split(".")[-1]
 
 
-def export_model(model, example_ids: list[int]) -> torch.export.ExportedProgram:
-    """Export the model for batch size 1 and any sequence length.
-
-    The example only starts the trace; the sequence dimension is exported as dynamic.
+def find_fake_quant_input(node: fx.Node) -> fx.Node:
     """
-    input_ids = torch.tensor([example_ids], dtype=torch.long)
-    attention_mask = torch.ones_like(input_ids)
-    seq = torch.export.Dim.AUTO
-    with torch.no_grad():
-        return torch.export.export(
-            LogitsOnly(model),
-            (input_ids, attention_mask),
-            dynamic_shapes={"input_ids": {1: seq}, "attention_mask": {1: seq}},
-            strict=False,
-        )
+    Find the input into PyTorch's fake quantization.
+    Quantization Process that Hugging Face runs, starting with tensor y:
+        - y_1 = To(y): Upscale y to float32 from bfloat16
+        - y_2 = max(|y_1|)
+        - y_3 = Reciprocal(y_2): = 127/y_2_
+        - y_4 = Multiply(y_3, x): 127x/y_3
+        - y_5 = Round(y_4)
+        - y_6 = Clamp(y_5): Clip to be within [-128, 127]
+        - y_7 = Div (Fake Quant): Divide values by 254, division scale
+        - *All of these steps occur in float32*
+        - y_8 = To(y_7): Convert from float32 to bfloat.16
 
+    * PyTorch aten.linear doesn't natively accept INT8 activations.
+    * Hugging Face mimics the rounding + clamping to get accurate values, but runs the post matmul division first to feed bfloat16 into aten.linear, roughly the same output aside from precision issues, but this is a waste and inefficient.
+    * This doesn't make use of addition inference
 
-@dataclass
-class FrontendResult:
-    program: torch.export.ExportedProgram
-    prompts: list[list[int]]
-    references: list[torch.Tensor]  # logits from the original model, one per prompt
+    Args:
+        Node: Projection Node
+    """
 
+    def check_quant_op() -> bool:
+        op = QUANT_OP_ORDER[quant_op_idx]
+        if not (cur_node.op == "call_function" and cur_node.target is op[1]):
+            logger.error(f'"{op[0]}" operation not found in fake quant trace back')
+            return False
+        return True
 
-# Validation?
-PROMPT_LENGTHS = (2, 3, 5, 8, 32, 128)
+    cur_node = node.args[0]
+    quant_op_idx = 0
 
+    # Trace back past "to" op, converting from float32 to bfloat.16
+    if not check_quant_op():
+        return cur_node
+    cur_node = cur_node.args[0]
+    quant_op_idx += 1
 
-def validation_prompts(bos: int) -> list[list[int]]:
-    return [synthetic_prompt(bos, n) for n in PROMPT_LENGTHS]
+    # Trace back past "div" op
+    if not check_quant_op():
+        return cur_node
+    cur_node = cur_node.args[0]
+    quant_op_idx += 1
 
+    # Trace back past "clamp" op
+    if not check_quant_op():
+        return cur_node
+    cur_node = cur_node.args[0]
+    quant_op_idx += 1
 
-def capture_references(model, prompts: list[list[int]]) -> list[torch.Tensor]:
-    if model.training:
-        raise ValueError("capture_references requires a model in eval mode")
+    # Trace back past "round" op
+    if not check_quant_op():
+        return cur_node
+    cur_node = cur_node.args[0]
+    quant_op_idx += 1
 
-    references = []
-    with torch.no_grad():
-        for prompt in prompts:
-            input_ids = torch.tensor([prompt], dtype=torch.long)
-            outputs = model(
-                input_ids=input_ids,
-                use_cache=False,
-                return_dict=True,
-            )
-            references.append(outputs.logits.clone())
-    return references
+    # Trace back past "multiply" op
+    if not check_quant_op():
+        return cur_node
+    cur_node = cur_node.args[0]
+    quant_op_idx += 1
 
+    # There is no reciprocal op for some reason, meaning we are now at the initial "to" step that upscales to float32
+    # We want the op before that that feeds the to, skipping another float32 cast
 
-def _op_name(target) -> str:
-    """'namespace::op' for registered ops, e.g. 'aten::linear' or 'bitnet::bitlinear'."""
-    schema = getattr(target, "_schema", None)
-    return schema.name if schema is not None else str(target)
+    if not check_quant_op():
+        return cur_node
+    cur_node = cur_node.args[0]
+    quant_op_idx += 1
 
+    # Check that there is an initial mul step that scales the attention/mlp output
+    if not check_quant_op():
+        return cur_node
 
-def validate_graph(
-    program: torch.export.ExportedProgram,
-    swap_count: int,
-    expected_swaps: int,
-    expected_ops: dict[str, int],
-) -> None:
-    """Checks G1 and G2."""
-    if swap_count != expected_swaps:
-        raise FrontendError(f"G1: swaps replaced {swap_count} layers, expected {expected_swaps}")
-
-    names = [_op_name(n.target) for n in program.graph.nodes if n.op == "call_function"]
-    for op, expected in expected_ops.items():
-        found = names.count(op)
-        if found != expected:
-            raise FrontendError(f"G2: graph has {found} {op} nodes, expected {expected}")
-
-
-def validate_logits(
-    program: torch.export.ExportedProgram,
-    prompts: list[list[int]],
-    references: list[torch.Tensor],
-    vocab_size: int,
-) -> None:
-    """Checks N1 and N2: run the exported graph and compare with the original model."""
-    if len(prompts) != len(references):
-        raise ValueError(f"{len(prompts)} prompts but {len(references)} references")
-
-    module = program.module()
-    with torch.no_grad():
-        for prompt, reference in zip(prompts, references):
-            n = len(prompt)
-            input_ids = torch.tensor([prompt], dtype=torch.long)
-            logits = module(input_ids, torch.ones_like(input_ids))
-
-            expected = [1, n, vocab_size]
-            if list(logits.shape) != expected:
-                raise FrontendError(
-                    f"N2: length {n}: logits shape {list(logits.shape)}, expected {expected}"
-                )
-            if logits.shape != reference.shape:
-                raise FrontendError(
-                    f"N1: length {n}: reference shape {list(reference.shape)} does not match logits {expected}"
-                )
-            if not torch.equal(logits, reference):
-                diff = (logits.float() - reference.float()).abs().max().item()
-                raise FrontendError(
-                    f"N1: length {n}: logits differ from reference (max abs diff {diff})"
-                )
-
-
-# def validate(
-#     program: torch.export.ExportedProgram,
-#     spec: ModelSpec,
-#     swap_count: int,
-#     prompts: list[list[int]],
-#     references: list[torch.Tensor],
-#     vocab_size: int,
-# ) -> None:
-#     """Run every check. Raises FrontendError on the first failure."""
-#     validate_graph(program, swap_count, spec.expected_swaps, spec.expected_ops)
-#     validate_logits(program, prompts, references, vocab_size)
+    # Return the initial mul node right before HF fake quant
+    return cur_node
