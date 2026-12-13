@@ -1,5 +1,6 @@
 models/
 logs/
+bench/results/
 
 build/
 build-debug/
@@ -15,5 +16,6 @@ __pycache__/
 
 # miscellaneous
 notes/
+
 
  __cmake_systeminformation/

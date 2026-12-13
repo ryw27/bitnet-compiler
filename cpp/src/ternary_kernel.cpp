@@ -38,40 +38,38 @@ torch::Tensor kernel(const torch::Tensor& activations, const torch::Tensor& weig
     TORCH_CHECK(weights.is_contiguous(), "Weights must be contiguous");
     TORCH_CHECK(activations.dim() >= 2, "Activations must have at least 2 dimensions");
     TORCH_CHECK(weights.dim() == 2, "Weights must be 2D");
-    TORCH_CHECK(activations.scalar_type() == torch::kFloat &&
-                    weights.scalar_type() == torch::kFloat,
-                "float32 only");
+    TORCH_CHECK(activations.scalar_type() == torch::kFloat ||
+                    activations.scalar_type() == torch::kBFloat16,
+                "Activations must be float32 or bfloat16");
+    TORCH_CHECK(weights.scalar_type() == torch::kInt8, "Weights must be int8");
 
     const int64_t cols = activations.size(-1);
     TORCH_CHECK(weights.size(1) == cols, "in_features mismatch");
 
-    if (cols == 0 || activations.numel() == 0) {
-        return at::matmul(activations, weights.transpose(0, 1));
+    const int64_t out_cols = weights.size(0);
+    std::vector<int64_t> out_shape = activations.sizes().vec();
+    out_shape.back() = out_cols;
+
+    if (activations.numel() == 0) {
+        return torch::zeros(out_shape, activations.scalar_type());
     }
 
     const int64_t rows = activations.numel() / cols;
-    const int64_t out_cols = weights.size(0);
 
-    // projection() only handles -1/0/1 and would silently skip anything else.
-    const at::Tensor ternary_weights = weights.to(torch::kInt8);
-    TORCH_CHECK(ternary_weights.abs().le(1).all().item<bool>() &&
-                    ternary_weights.to(torch::kFloat).equal(weights),
-                "Weights must be ternary (-1, 0, 1)");
+    const at::Tensor float_activations = activations.to(torch::kFloat);
 
     at::Tensor quantized = torch::empty({rows, cols}, torch::kInt8);
     at::Tensor product = torch::empty({rows, out_cols}, torch::kInt32);
     at::Tensor out = torch::empty({rows, out_cols}, torch::kFloat);
 
     const float inverse_scale = quant::quantize_activations(
-        activations.data_ptr<float>(), quantized.data_ptr<int8_t>(), 8, rows, cols);
-    projection(quantized.data_ptr<int8_t>(), ternary_weights.data_ptr<int8_t>(),
+        float_activations.data_ptr<float>(), quantized.data_ptr<int8_t>(), 8, rows, cols);
+    projection(quantized.data_ptr<int8_t>(), weights.data_ptr<int8_t>(),
                product.data_ptr<int32_t>(), rows, cols, cols, out_cols);
     quant::dequantize_activations(product.data_ptr<int32_t>(), out.data_ptr<float>(),
                                   1.0F / inverse_scale, rows, out_cols);
 
-    std::vector<int64_t> out_shape = activations.sizes().vec();
-    out_shape.back() = out_cols;
-    return out.view(out_shape);
+    return out.view(out_shape).to(activations.scalar_type());
 }
 
 TORCH_LIBRARY(bitnet_cpp, m) { m.def("ternary_linear(Tensor x, Tensor w) -> Tensor"); }

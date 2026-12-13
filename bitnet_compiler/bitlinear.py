@@ -68,11 +68,23 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
     return gm
 
 
+def to_ternary_int8(weight: torch.Tensor) -> torch.Tensor:
+    """Convert -1/0/1 weights of any dtype to the int8 that ternary_linear takes.
+
+    Call this once per layer, at load time: it reads every weight twice.
+    """
+    ternary = weight.to(torch.int8).contiguous()
+    if not (torch.equal(ternary.to(weight.dtype), weight) and (ternary.abs() <= 1).all()):
+        raise ValueError("weights must be ternary (-1, 0, 1)")
+    return ternary
+
+
 @torch.library.custom_op("bitnet::bitlinear", mutates_args=())
 def bitlinear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    result = torch.ops.bitnet_cpp.ternary_linear(
-        x.float().contiguous(), weight.float().contiguous()
-    )
+    # Slow path for weights that were not converted at load time.
+    if weight.dtype != torch.int8:
+        weight = to_ternary_int8(weight)
+    result = torch.ops.bitnet_cpp.ternary_linear(x.float().contiguous(), weight.contiguous())
     return (result * scale.float()).to(dtype=x.dtype)
 
 
