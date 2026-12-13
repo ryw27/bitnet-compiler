@@ -4,6 +4,33 @@
 #include <torch/extension.h>
 #include <torch/library.h>
 
+void projection(const int8_t* input, const int8_t* weights, int32_t* output, int64_t in_height,
+                int64_t in_width, int64_t w_height, int64_t w_width) {
+    int64_t out_width = w_width;
+    int64_t out_height = in_height;
+    at::parallel_for(0, out_width, bitnet::grain_size(out_width), [&](int64_t begin, int64_t end) {
+        for (int64_t j = begin; j < end; ++j) {
+            for (int64_t i = 0; i < out_height; ++i) {
+                int32_t pvalue = 0;
+                for (int64_t k = 0; k < in_width; ++k) {
+                    int8_t weight_val = weights[j * in_width + k];
+                    switch (weight_val) {
+                    case 1:
+                        pvalue += input[i * in_width + k];
+                        break;
+                    case -1:
+                        pvalue -= input[i * in_width + k];
+                        break;
+                    case 0:
+                        break;
+                    }
+                }
+                output[i * out_width + j] = pvalue;
+            }
+        }
+    });
+}
+
 torch::Tensor kernel(const torch::Tensor& activations, const torch::Tensor& weights) {
     TORCH_CHECK(activations.device().is_cpu(), "Device must be CPU");
     TORCH_CHECK(weights.device().is_cpu(), "Device must be CPU");
@@ -23,16 +50,28 @@ torch::Tensor kernel(const torch::Tensor& activations, const torch::Tensor& weig
     }
 
     const int64_t rows = activations.numel() / cols;
-    auto quantized = torch::empty(activations.sizes(), activations.options().dtype(torch::kInt8));
-    auto dequantized = torch::empty_like(activations);
+    const int64_t out_cols = weights.size(0);
+
+    // projection() only handles -1/0/1 and would silently skip anything else.
+    const at::Tensor ternary_weights = weights.to(torch::kInt8);
+    TORCH_CHECK(ternary_weights.abs().le(1).all().item<bool>() &&
+                    ternary_weights.to(torch::kFloat).equal(weights),
+                "Weights must be ternary (-1, 0, 1)");
+
+    at::Tensor quantized = torch::empty({rows, cols}, torch::kInt8);
+    at::Tensor product = torch::empty({rows, out_cols}, torch::kInt32);
+    at::Tensor out = torch::empty({rows, out_cols}, torch::kFloat);
 
     const float inverse_scale = quant::quantize_activations(
         activations.data_ptr<float>(), quantized.data_ptr<int8_t>(), 8, rows, cols);
+    projection(quantized.data_ptr<int8_t>(), ternary_weights.data_ptr<int8_t>(),
+               product.data_ptr<int32_t>(), rows, cols, cols, out_cols);
+    quant::dequantize_activations(product.data_ptr<int32_t>(), out.data_ptr<float>(),
+                                  1.0F / inverse_scale, rows, out_cols);
 
-    quant::dequantize_activations(quantized.data_ptr<int8_t>(), dequantized.data_ptr<float>(),
-                                  1.0F / inverse_scale, rows, cols);
-
-    return at::matmul(dequantized, weights.transpose(0, 1));
+    std::vector<int64_t> out_shape = activations.sizes().vec();
+    out_shape.back() = out_cols;
+    return out.view(out_shape);
 }
 
 TORCH_LIBRARY(bitnet_cpp, m) { m.def("ternary_linear(Tensor x, Tensor w) -> Tensor"); }

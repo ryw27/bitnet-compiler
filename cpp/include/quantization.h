@@ -8,6 +8,6 @@ void clip(const float* input, int8_t* output, float inverse_scale, int64_t matri
           float lower);
 float quantize_activations(const float* input, int8_t* output, int bits, int64_t height,
                            int64_t width);
-void dequantize_activations(const int8_t* input, float* output, float scale_factor, int64_t height,
+void dequantize_activations(const int32_t* input, float* output, float scale_factor, int64_t height,
                             int64_t width);
 } // namespace quant
