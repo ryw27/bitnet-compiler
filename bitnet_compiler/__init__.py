@@ -6,6 +6,9 @@ from pathlib import Path
 import click
 from loguru import logger
 from safetensors import safe_open
+from transformers import AutoModel
+
+import bitnet_compiler.bitlinear as bitlinear
 
 MODEL_DIR = Path("./models/bitnet-b1.58-2B-4T/")
 MODEL_ID = "microsoft/bitnet-b1.58-2B-4T"
@@ -38,20 +41,23 @@ def setup_logging(debug: bool) -> None:
 def main(debug: bool) -> None:
     """Run the BitNet compilation flow."""
     setup_logging(debug)
-
     logger.info("=============== Starting New Run ===============")
 
-    weights = MODEL_DIR / "model.safetensors"
-    with safe_open(str(weights), framework="pt", device="cpu") as model:
-        # All 30 layers share the same structure
-        # model.eval()
-        # first_tensor = f.get_tensor(f.keys()[0])
-        # print(f.keys()[0], tuple(first_tensor.shape), first_tensor.dtype)
-        # last_tensor = f.get_tensor(f.keys()[-1])
-        # print(f.keys()[-1], tuple(last_tensor.shape), last_tensor.dtype)
-        # for k in list(f.keys()):
-        #     t = f.get_tensor(k)
-        #     print(k, tuple(t.shape), t.dtype)
-        key = model.keys()[3]
-        tensor = model.get_tensor(key)
-        logger.info("{}  shape={}  dtype={}", key, tuple(tensor.shape), tensor.dtype)
+    # Eval() to switch to inference mode
+    model = AutoModel.from_pretrained(MODEL_DIR).eval()
+
+    # Run graph transformations
+    model = bitlinear.graph_transform(model)
+
+    # Pack weights
+    weights_file = MODEL_DIR / "model.safetensors"
+    with safe_open(str(weights_file), framework="pt", device="cpu") as weights:
+        print("TODO: Pack weights")
+        print(weights.keys()[0])
+    #     for layer in weights.keys():
+    #         # Pack projection weights
+    #         tensor = weights.get_tensor(layer)
+    #         if "proj" in layer:
+    #             packer.pack_ternary(tensor)
+    #         else:
+    #             packer.pack_norm(tensor)
