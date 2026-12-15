@@ -53,6 +53,8 @@ def pack_projection_weights(model: nn.Module) -> int:
     packed = 0
     with torch.no_grad():
         for name, param in model.named_parameters():
+            if packed == 2:
+                break
             if "proj" not in name:
                 continue
             # Get the packed tensor using our packer
