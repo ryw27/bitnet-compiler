@@ -48,26 +48,6 @@ def _(x, weight, scale):
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
 
-def pack_projection_weights(model: nn.Module) -> int:
-    """Go through all model parameters that we want to edit and repoint them to our custom packed weights"""
-    packed = 0
-    with torch.no_grad():
-        for name, param in model.named_parameters():
-            if "proj" not in name:
-                continue
-            # Get the packed tensor using our packer
-            out = torch.ops.bitnet_cpp.pack_weights(param)
-            if out.shape != param.shape or out.dtype != param.dtype:
-                raise RuntimeError(
-                    f"Packer failed on {name}, got {tuple(out.shape)} {out.dtype}\nexpected {tuple(param.shape)}, {param.dtype}"
-                )
-            # Repoint the param to our packed weights
-            param.copy_(out)
-            packed += 1
-    logger.info("Packed {} projection weights via bitnet_cpp.pack_weights", packed)
-    return packed
-
-
 def graph_transform(org_bitnet: nn.Module) -> nn.Module:
     """Transform the model graph by replacing quant and projections with our custom op"""
 
@@ -77,8 +57,13 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
         org_bitnet, args=(dummy_input_ids,), kwargs={"use_cache": False}
     )
     gm = exported.graph_module
-    replaced = 0
 
+    param_map = {
+        name: exported.state_dict[fqn]
+        for name, fqn in exported.graph_signature.inputs_to_parameters.items()
+    }
+
+    replaced = 0
     for node in gm.graph.nodes:
         if node.op != "call_function" or node.target is not torch.ops.aten.linear.default:
             continue
@@ -95,10 +80,18 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
         scale = mul_node.args[1]
         # Trace the quantization back to its source, no need to delete since eliminate_dead_code will handle those deletions, the quant is a separate component in the graph now
         raw_input = find_fake_quant_input(node)
+
+        # Pack weights
+        with torch.no_grad():
+            packed_tensor = torch.ops.bitnet_cpp.pack_weights(param_map[weight.name])
+        buf_name = f"packed_{weight.name}"
+        gm.register_buffer(buf_name, packed_tensor)
+
         with gm.graph.inserting_before(mul_node):
+            packed_weight_node = gm.graph.get_attr(buf_name)
             new_node = gm.graph.call_function(
                 torch.ops.bitnet.bitlinear.default,
-                args=(raw_input, weight, scale),
+                args=(raw_input, packed_weight_node, scale),
             )
 
         mul_node.replace_all_uses_with(new_node)
@@ -109,7 +102,7 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
     gm.graph.eliminate_dead_code()
     gm.graph.lint()
     gm.recompile()
-    logger.info("Replaced {} projections with custom kernel", replaced)
+    logger.info("Replaced and packed {} projections with custom kernel", replaced)
     return gm
 
 
