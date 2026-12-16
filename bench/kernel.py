@@ -78,33 +78,55 @@ def stock(activations, weights):
     quantized_8bit = ActQuant.apply(activations)
     return F.linear(quantized_8bit, weights)
 
+def summarize(times, activations, weights):
+    """Latency percentiles and throughput for one op on one shape.
+
+    Throughput divides one call's work by its median latency:
+      tokens/s:    rows processed per second
+      GOPS:        rows * in * out operations (one add per weight), the same count for every op
+      weight GB/s: bytes of the weights the op is given, read once per call
+    """
+    rows, num_inputs = activations.shape
+    num_outputs = weights.size(0)
+    p50 = statistics.median(times)
+    cuts = statistics.quantiles(times, n=100)  # 99 cut points: cuts[89] is p90, cuts[98] is p99
+    return {
+        "p50_ms": p50 * 1000,
+        "p90_ms": cuts[89] * 1000,
+        "p99_ms": cuts[98] * 1000,
+        "min_ms": min(times) * 1000,
+        "tokens_per_s": rows / p50,
+        "gops": rows * num_inputs * num_outputs / p50 / 1e9,
+        "weight_gbps": weights.numel() * weights.element_size() / p50 / 1e9,
+    }
+
+
 def bench_performance():
-    num_iterations = 50
+    num_iterations = 200  # p99 needs enough samples to mean more than "the slowest call"
     results = []
-    print(f"{'layer':<14}{'shape':>14}{'ternary ms':>12}{'fp32 ms':>10}{'bf16 ms':>10}")
+    print(f"{'layer':<14}{'op':<10}{'p50 ms':>10}{'p99 ms':>10}{'GOPS':>9}{'weight GB/s':>13}")
     for name, (num_inputs, num_outputs) in LAYER_SHAPES.items():
         activations, weights = make_inputs(num_inputs, num_outputs)
-        ternary_linear_timings = time_op(torch.ops.bitnet_cpp.ternary_linear, activations, weights, num_iterations)
-        baseline_fp32_timings = time_op(stock, activations, weights, num_iterations)
-        baseline_bf16_timings = time_op(
-            stock, activations.to(torch.bfloat16), weights.to(torch.bfloat16), num_iterations
-        )
-        ternary_ms = statistics.median(ternary_linear_timings) * 1000
-        fp32_ms = statistics.median(baseline_fp32_timings) * 1000
-        bf16_ms = statistics.median(baseline_bf16_timings) * 1000
-        shape = f"{num_inputs}->{num_outputs}"
-        print(f"{name:<14}{shape:>14}{ternary_ms:>12.3f}{fp32_ms:>10.3f}{bf16_ms:>10.3f}")
-        results.append({
-            "layer": name,
-            "in_features": num_inputs,
-            "out_features": num_outputs,
-            "rows": activations.size(0),
-            "threads": torch.get_num_threads(),
-            "iterations": num_iterations,
-            "ternary_ms": ternary_ms,
-            "fp32_ms": fp32_ms,
-            "bf16_ms": bf16_ms,
-        })
+        ops = {
+            "ternary": (torch.ops.bitnet_cpp.ternary_linear, activations, weights),
+            "fp32": (stock, activations, weights),
+            "bf16": (stock, activations.to(torch.bfloat16), weights.to(torch.bfloat16)),
+        }
+        for op_name, (op, op_activations, op_weights) in ops.items():
+            times = time_op(op, op_activations, op_weights, num_iterations)
+            stats = summarize(times, op_activations, op_weights)
+            print(f"{name:<14}{op_name:<10}{stats['p50_ms']:>10.3f}{stats['p99_ms']:>10.3f}"
+                  f"{stats['gops']:>9.2f}{stats['weight_gbps']:>13.2f}")
+            results.append({
+                "layer": name,
+                "in_features": num_inputs,
+                "out_features": num_outputs,
+                "rows": activations.size(0),
+                "threads": torch.get_num_threads(),
+                "iterations": num_iterations,
+                "op": op_name,
+                **stats,
+            })
     return results
 
 @torch.inference_mode()
