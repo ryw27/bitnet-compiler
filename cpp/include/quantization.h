@@ -17,4 +17,11 @@ void quantize_activations(const float* in, int8_t* out, float* inv_scale, int64_
 void quantize_activations(const c10::BFloat16* in, int8_t* out, float* inv_scale, int64_t rows,
                           int64_t cols);
 
+// The same quantization with plain loops only, no SIMD intrinsics, on any CPU. Same results as
+// quantize_activations, bit for bit.
+void quantize_activations_scalar(const float* in, int8_t* out, float* inv_scale, int64_t rows,
+                                 int64_t cols);
+void quantize_activations_scalar(const c10::BFloat16* in, int8_t* out, float* inv_scale,
+                                 int64_t rows, int64_t cols);
+
 } // namespace quant

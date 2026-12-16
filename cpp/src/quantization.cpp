@@ -24,7 +24,8 @@ int8_t quantize_value(float x, float s) {
 }
 
 // Quantize one row of n values and return its inv_scale. T is float or c10::BFloat16.
-template <typename T> float quantize_row(const T* x, int8_t* q, int64_t n) {
+// Plain loops, no SIMD intrinsics: runs on any CPU.
+template <typename T> float quantize_row_scalar(const T* x, int8_t* q, int64_t n) {
     float m = 0.0f;
     for (int64_t i = 0; i < n; ++i) {
         m = std::max(m, std::abs(static_cast<float>(x[i])));
@@ -43,8 +44,9 @@ __m512 load_bf16_as_f32(const c10::BFloat16* p) {
     return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(v), 16));
 }
 
-// AVX-512 version of quantize_row for bfloat16, 16 values at a time with a scalar tail.
-template <> float quantize_row(const c10::BFloat16* x, int8_t* q, int64_t n) {
+// AVX-512 version of quantize_row_scalar for bfloat16, 16 values at a time with a scalar tail.
+// Bit for bit equal to quantize_row_scalar.
+float quantize_row_avx512(const c10::BFloat16* x, int8_t* q, int64_t n) {
     const int64_t vec_end = n - n % 16;
 
     __m512 max_vec = _mm512_setzero_ps();
@@ -71,8 +73,20 @@ template <> float quantize_row(const c10::BFloat16* x, int8_t* q, int64_t n) {
 }
 #endif
 
-template <typename T>
-void quantize_rows(const T* in, int8_t* out, float* inv_scale, int64_t rows, int64_t cols) {
+// The fastest row quantizer this build has for T.
+template <typename T> float quantize_row_fastest(const T* x, int8_t* q, int64_t n) {
+    return quantize_row_scalar(x, q, n);
+}
+#ifdef __AVX512F__
+template <> float quantize_row_fastest(const c10::BFloat16* x, int8_t* q, int64_t n) {
+    return quantize_row_avx512(x, q, n);
+}
+#endif
+
+// Quantize every row with quantize_row(x, q, n), which returns the row's inv_scale.
+template <typename T, typename RowFn>
+void quantize_rows(const T* in, int8_t* out, float* inv_scale, int64_t rows, int64_t cols,
+                   RowFn quantize_row) {
     // Each task gets whole rows: every row is independent, so threads never share data.
     at::parallel_for(0, rows, /*grain_size=*/1, [&](int64_t r0, int64_t r1) {
         for (int64_t r = r0; r < r1; ++r) {
@@ -85,12 +99,22 @@ void quantize_rows(const T* in, int8_t* out, float* inv_scale, int64_t rows, int
 
 void quantize_activations(const float* in, int8_t* out, float* inv_scale, int64_t rows,
                           int64_t cols) {
-    quantize_rows(in, out, inv_scale, rows, cols);
+    quantize_rows(in, out, inv_scale, rows, cols, quantize_row_fastest<float>);
 }
 
 void quantize_activations(const c10::BFloat16* in, int8_t* out, float* inv_scale, int64_t rows,
                           int64_t cols) {
-    quantize_rows(in, out, inv_scale, rows, cols);
+    quantize_rows(in, out, inv_scale, rows, cols, quantize_row_fastest<c10::BFloat16>);
+}
+
+void quantize_activations_scalar(const float* in, int8_t* out, float* inv_scale, int64_t rows,
+                                 int64_t cols) {
+    quantize_rows(in, out, inv_scale, rows, cols, quantize_row_scalar<float>);
+}
+
+void quantize_activations_scalar(const c10::BFloat16* in, int8_t* out, float* inv_scale,
+                                 int64_t rows, int64_t cols) {
+    quantize_rows(in, out, inv_scale, rows, cols, quantize_row_scalar<c10::BFloat16>);
 }
 
 } // namespace quant
