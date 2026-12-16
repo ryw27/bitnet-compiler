@@ -23,6 +23,7 @@ QUANT_OP_ORDER: list = [
     ("To", torch.ops.aten.to.dtype),
     ("Mul", torch.ops.aten.mul.Tensor),
 ]
+KERNEL = "combined_kernel"
 
 
 def show_node(node):
@@ -38,8 +39,8 @@ def show_node(node):
 @torch.library.custom_op("bitnet::bitlinear", mutates_args=())
 def bitlinear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Register custom kernel"""
-    result = torch.ops.bitnet_cpp.kernel(x.float(), weight.float())
-    return (result * scale.float()).to(dtype=x.dtype)
+    result = getattr(torch.ops.bitnet_cpp, KERNEL)(x, weight)
+    return (result * scale.to(dtype=result.dtype)).to(dtype=x.dtype)
 
 
 @bitlinear.register_fake
