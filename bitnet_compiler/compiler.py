@@ -38,9 +38,9 @@ def show_node(node):
 
 @torch.library.custom_op("bitnet::bitlinear", mutates_args=())
 def bitlinear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Register custom kernel"""
-    result = getattr(torch.ops.bitnet_cpp, KERNEL)(x, weight)
-    return (result * scale.to(dtype=result.dtype)).to(dtype=x.dtype)
+    """Register custom kernel. `weight` is the packed uint8 [N, K/4] output of pack_weights."""
+    result = getattr(torch.ops.bitnet_cpp, KERNEL)(x.contiguous(), weight, scale)
+    return result
 
 
 @bitlinear.register_fake

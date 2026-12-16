@@ -3,7 +3,9 @@
 #include <ATen/Parallel.h>
 #include <algorithm>
 #include <cmath>
+#ifdef __AVX512F__
 #include <immintrin.h>
+#endif
 
 constexpr float kMinAbs = 1e-5f; // ActQuant: .clamp_(min=1e-5)
 constexpr float kQMax = 127.0f;
@@ -41,12 +43,16 @@ float quantize_bfloat16_row_to_int8(const c10::BFloat16* x_row, int8_t* out_row,
 float row_max_abs(const float* x, int64_t n) {
     float m = 0.0f;
     for (int64_t i = 0; i < n; ++i) {
-        m = std::max(m, std::abs(x[i]));
+        m = std::max(m, std::abs(static_cast<float>(x[i])));
     }
-    return m;
+    const float s = inv_scale_of(m);
+    for (int64_t i = 0; i < n; ++i) {
+        q[i] = quantize_value(static_cast<float>(x[i]), s);
+    }
+    return s;
 }
 
-void quantize_activations(const float* in, int8_t* out, float* inv_scale, int64_t rows,
+void quantize_parallel(const float* in, int8_t* out, float* inv_scale, int64_t rows,
                           int64_t cols) {
     at::parallel_for(0, rows, /*grain_size=*/1, [&](int64_t r0, int64_t r1) {
         for (int64_t r = r0; r < r1; ++r) {
@@ -62,7 +68,7 @@ void quantize_activations(const float* in, int8_t* out, float* inv_scale, int64_
     });
 }
 
-void dequantize_activations(const int32_t* in, const float* inv_scale, float* out, int64_t rows,
+void dequantize_parallel(const int32_t* in, const float* inv_scale, float* out, int64_t rows,
                             int64_t cols) {
     at::parallel_for(0, rows, /*grain_size=*/1, [&](int64_t r0, int64_t r1) {
         for (int64_t r = r0; r < r1; ++r) {
@@ -70,6 +76,19 @@ void dequantize_activations(const int32_t* in, const float* inv_scale, float* ou
             for (int64_t c = 0; c < cols; ++c) {
                 out[r * cols + c] = static_cast<float>(in[r * cols + c]) / s;
             }
+        }
+    });
+}
+
+// TODO: Maybe this is a better idea than separating out into functions, figure it out
+// Quantize every row with quantize_row(x, q, n), which returns the row's inv_scale.
+template <typename T, typename RowFn>
+void quantize_rows(const T* in, int8_t* out, float* inv_scale, int64_t rows, int64_t cols,
+                   RowFn quantize_row) {
+    // Each task gets whole rows: every row is independent, so threads never share data.
+    at::parallel_for(0, rows, /*grain_size=*/1, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            inv_scale[r] = quantize_row(in + r * cols, out + r * cols, cols);
         }
     });
 }
