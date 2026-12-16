@@ -37,6 +37,7 @@ uint8_t return_weight_bits(int raw_val) {
     }
     TORCH_CHECK(false, "pack_weights: expected ternary weight in {-1, 0, +1}, got ", raw_val);
 }
+
 torch::Tensor pack_weights(const torch::Tensor& weights) {
     // Placeholder: own a contiguous copy. Real ternary packing lands here later.
     TORCH_CHECK(weights.defined(), "pack_weights: weights is undefined");
@@ -47,26 +48,23 @@ torch::Tensor pack_weights(const torch::Tensor& weights) {
     const int64_t N = weights.size(0);
     const int64_t K = weights.size(1);
 
+    TORCH_CHECK(K % 256 == 0, "pack_weights: K must be a multiple of 256");
     const int64_t bytes_per_row = K / 4;
-    uint8_t* out_ptr = static_cast<uint8_t*>(std::aligned_alloc(64, bytes_per_row * N));
+    const size_t total_bytes = bytes_per_row * N;
+
+    uint8_t* out_ptr = static_cast<uint8_t*>(std::aligned_alloc(64, total_bytes));
 
     // Pack in row major
-    for (int row = 0; row < N; row++) {
+    for (int64_t row = 0; row < N; row++) {
         const c10::BFloat16* row_in = matrix + row * K;
-        uint8_t* row_out = out_ptr + row * K;
-        for (int col = 0; col < K; col += 4) {
+        uint8_t* row_out = out_ptr + row * bytes_per_row;
+        for (int64_t col = 0; col < K; col += 4) {
             // Pack 4 weights into one byte
-            int8_t res = 0;
-            int val0 = static_cast<int>(row_in[col]);
-            int val1 = static_cast<int>(row_in[col + 1]);
-            int val2 = static_cast<int>(row_in[col + 2]);
-            int val3 = static_cast<int>(row_in[col + 3]);
-
-            res |= return_weight_bits(val0) << 0;
-            res |= return_weight_bits(val1) << 2;
-            res |= return_weight_bits(val2) << 4;
-            res |= return_weight_bits(val3) << 6;
-
+            uint8_t res = 0;
+            res |= return_weight_bits(static_cast<float>(row_in[col])) << 0;
+            res |= return_weight_bits(static_cast<float>(row_in[col + 1])) << 2;
+            res |= return_weight_bits(static_cast<float>(row_in[col + 2])) << 4;
+            res |= return_weight_bits(static_cast<float>(row_in[col + 3])) << 6;
             row_out[col / 4] = res;
         }
     }
