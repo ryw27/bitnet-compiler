@@ -1,23 +1,27 @@
 #pragma once
-// #include <immintrin.h>
-// #include <arm_neon.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <vector>
 
-#include <cstddef>
-#include <ATen/Parallel.h>
-#include <ATen/TensorIterator.h>
+#include <immintrin.h>
+#include <omp.h>
 #include <torch/torch.h>
 
-namespace bitnet{
 constexpr int64_t DEFAULT_GRAIN_SIZE = at::internal::GRAIN_SIZE; // 32768
+
 inline int64_t grain_size(int64_t operations) {
-    return std::max<int64_t>(1, DEFAULT_GRAIN_SIZE/operations);
+    return std::max<int64_t>(1, DEFAULT_GRAIN_SIZE / operations);
 }
 
-}
-
-// Fused ternary linear: Y = quant(X) * W^T * weight_scale, returned in X's dtype.
-//   input:        [..., K] float32 or bfloat16 activations, quantized per token to int8
-//   weights:      [N, K/4] uint8, 2-bit packed by pack_weights
-//   weight_scale: 1 or N floats
+// Executes a fused ternary linear projection: Y = X*W^T + scale
+// 1. INT8 quantization of bfloat16 activations X [..., K]
+// 2. Branchless AVX-512 masked addition against 2-bit packed weights [N, K/4]
+// 3. Float32 rescaling and store as bfloat16
 torch::Tensor ternary_linear(const torch::Tensor& input, const torch::Tensor& weights,
-                             const torch::Tensor& weight_scale);
+                             const torch::Tensor& scale);
+
+// Quant steps
