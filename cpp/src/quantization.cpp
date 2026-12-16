@@ -10,7 +10,7 @@ constexpr float kQMax = 127.0f;
 constexpr float kQMin = -128.0f;
 
 // ----------------------- AVX-only kernel quant helpers -------------------------------
-__m512 load_bf16_as_f32(const c10::BFloat16* ptr) {
+static __m512 load_bf16_as_f32(const c10::BFloat16* ptr) {
     __m256i bf16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
     __m512i f32i = _mm512_cvtepu16_epi32(bf16);
     return _mm512_castsi512_ps(_mm512_slli_epi32(f32i, 16));
@@ -39,36 +39,22 @@ float quantize_row_bf16(const c10::BFloat16* x_row, int8_t* out_row, int64_t in_
 }
 
 // ----------------------- Parallel-only kernel quant helpers -------------------------------
-float row_max_abs(const float* x, int64_t n) {
-    float m = 0.0f;
-    for (int64_t i = 0; i < n; ++i) {
-        m = std::max(m, std::abs(x[i]));
-    }
-    return m;
-}
-
-void quantize_parallel(const float* in, int8_t* out, float* inv_scale, int64_t rows, int64_t cols) {
+void quantize_parallel_bf16(const c10::BFloat16* in, int8_t* out, float* inv_scale, int64_t rows,
+                            int64_t cols) {
     at::parallel_for(0, rows, /*grain_size=*/1, [&](int64_t r0, int64_t r1) {
         for (int64_t r = r0; r < r1; ++r) {
-            const float* x = in + r * cols;
-            int8_t* q = out + r * cols;
-            const float s = kQMax * (1.0f / std::max(row_max_abs(x, cols), kMinAbs));
+            const c10::BFloat16* x = in + r * cols;
+            float absmax = 0.0f;
             for (int64_t c = 0; c < cols; ++c) {
-                q[c] = static_cast<int8_t>(std::clamp(std::nearbyint(x[c] * s), kQMin, kQMax));
+                absmax = std::max(absmax, std::abs(static_cast<float>(x[c])));
+            }
+            const float s = kQMax * (1.0f / std::max(absmax, kMinAbs));
+            int8_t* q = out + r * cols;
+            for (int64_t c = 0; c < cols; ++c) {
+                q[c] = static_cast<int8_t>(
+                    std::clamp(std::nearbyint(static_cast<float>(x[c]) * s), kQMin, kQMax));
             }
             inv_scale[r] = s;
-        }
-    });
-}
-
-void dequantize_parallel(const int32_t* in, const float* inv_scale, float* out, int64_t rows,
-                         int64_t cols) {
-    at::parallel_for(0, rows, /*grain_size=*/1, [&](int64_t r0, int64_t r1) {
-        for (int64_t r = r0; r < r1; ++r) {
-            const float s = inv_scale[r];
-            for (int64_t c = 0; c < cols; ++c) {
-                out[r * cols + c] = static_cast<float>(in[r * cols + c]) / s;
-            }
         }
     });
 }
