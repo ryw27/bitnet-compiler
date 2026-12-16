@@ -36,10 +36,6 @@ Python_add_library(bitnet_ops MODULE WITH_SOABI
 target_include_directories(bitnet_ops PRIVATE cpp/include)
 target_compile_definitions(bitnet_ops PRIVATE TORCH_EXTENSION_NAME=bitnet_ops)
 target_compile_options(bitnet_ops PRIVATE ${TORCH_CXX_FLAGS})
-# Build for the host CPU, so AVX-512 kernels are compiled in where the CPU has them
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-  target_compile_options(bitnet_ops PRIVATE -march=native)
-endif()
 target_link_libraries(bitnet_ops PRIVATE ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY})
 set_target_properties(bitnet_ops PROPERTIES
   BUILD_RPATH "${TORCH_INSTALL_PREFIX}/lib"
