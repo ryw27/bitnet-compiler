@@ -27,9 +27,11 @@ unset(CMAKE_FIND_USE_CMAKE_SYSTEM_PATH)
 unset(CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH)
 
 # Compile listed.cpp files into a .so for the python executables
-Python_add_library(bitnet_ops MODULE WITH_SOABI 
-  cpp/src/packer.cpp 
-  cpp/src/quantization.cpp 
+Python_add_library(bitnet_ops MODULE WITH_SOABI
+  cpp/src/packer.cpp
+  cpp/src/quantization.cpp
+  cpp/src/parallel_kernel.cpp
+  cpp/src/avx_kernel.cpp
   cpp/src/ternary_kernel.cpp
 )
 # Wire our cpp files with includes and PyTorch CMake build

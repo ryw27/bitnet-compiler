@@ -23,6 +23,7 @@ QUANT_OP_ORDER: list = [
     ("To", torch.ops.aten.to.dtype),
     ("Mul", torch.ops.aten.mul.Tensor),
 ]
+KERNEL = "combined_kernel"
 
 
 def show_node(node):
@@ -38,7 +39,8 @@ def show_node(node):
 @torch.library.custom_op("bitnet::bitlinear", mutates_args=())
 def bitlinear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Register custom kernel. `weight` is the packed uint8 [N, K/4] output of pack_weights."""
-    return torch.ops.bitnet_cpp.ternary_linear(x.contiguous(), weight, scale)
+    result = getattr(torch.ops.bitnet_cpp, KERNEL)(x.contiguous(), weight, scale)
+    return result
 
 
 @bitlinear.register_fake
