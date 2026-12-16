@@ -101,6 +101,39 @@ def bench_performance(ops):
         })
     return results
 
+PHASES = ("setup", "quantize", "projection", "rescale")
+
+
+def bench_phases(compiled_op, num_iterations=5):
+    """Where one compiled forward pass's time goes: the ternary_linear phases, summed over all of
+    the pass's projection calls, and the rest of the model (attention, norms, embeddings, and
+    calling each custom op from Python)."""
+    input_ids = make_inputs()
+    compiled_op(input_ids)  # warm-up
+    torch.ops.bitnet_cpp.profile_stats()  # discard warm-up
+    torch.ops.bitnet_cpp.set_profiling(True)
+    begin = time.perf_counter()
+    for _ in range(num_iterations):
+        compiled_op(input_ids)
+    pass_ms = (time.perf_counter() - begin) * 1000 / num_iterations
+    torch.ops.bitnet_cpp.set_profiling(False)
+
+    calls, *phase_ns = torch.ops.bitnet_cpp.profile_stats().tolist()
+    phase_ms = {p: ns / num_iterations / 1e6 for p, ns in zip(PHASES, phase_ns, strict=True)}
+    phase_ms["rest_of_model"] = max(0.0, pass_ms - sum(phase_ms.values()))
+    print(f"compiled forward pass: {pass_ms:.1f} ms, {calls // num_iterations} ternary_linear calls")
+    for phase, ms in phase_ms.items():
+        print(f"  {phase:<15}{ms:>10.1f} ms {ms / pass_ms:>5.0%}")
+    return [{
+        "seq_len": SEQ_LEN,
+        "threads": torch.get_num_threads(),
+        "iterations": num_iterations,
+        "ternary_linear_calls": calls // num_iterations,
+        "total_ms": pass_ms,
+        **{f"{p}_ms": ms for p, ms in phase_ms.items()},
+    }]
+
+
 @torch.inference_mode()
 def main():
     torch.manual_seed(0)
@@ -110,12 +143,13 @@ def main():
     ops = {"stock": stock(model), "compiled": compile_model(model)}
     validate_correctness(ops["stock"], ops["compiled"])
     save(bench_performance(ops))
+    save(bench_phases(ops["compiled"]), prefix="model_phases")
 
 
-def save(results):
+def save(results, prefix="model"):
     results_dir = Path(__file__).resolve().parent / "results"
     results_dir.mkdir(exist_ok=True)
-    path = results_dir / f"model_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    path = results_dir / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.csv"
 
     with path.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=results[0].keys())

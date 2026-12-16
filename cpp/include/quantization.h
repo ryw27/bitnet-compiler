@@ -1,4 +1,5 @@
 #pragma once
+#include <c10/util/BFloat16.h>
 #include <cstdint>
 
 namespace quant {
@@ -7,22 +8,20 @@ namespace quant {
 //   inv_scale[r] = 127 / max(max_abs(row r), 1e-5)
 //   out[r, c]    = clamp(round_half_to_even(in[r, c] * inv_scale[r]), -128, 127)
 //
-//   in:        rows x cols floats, row-major (one row per token)
+//   in:        rows x cols float32 or bfloat16, row-major (one row per token).
+//              bfloat16 uses AVX-512 when built with it, bit for bit equal to the scalar path.
 //   out:       rows x cols int8, row-major
 //   inv_scale: rows floats, one per token (written by this function)
-void quantize_activations(const float *in, int8_t *out, float *inv_scale, int64_t rows,
+void quantize_activations(const float* in, int8_t* out, float* inv_scale, int64_t rows,
+                          int64_t cols);
+void quantize_activations(const c10::BFloat16* in, int8_t* out, float* inv_scale, int64_t rows,
                           int64_t cols);
 
-// Scale integer values back to floats, one scale per row: out[r, c] = in[r, c] / inv_scale[r].
-//
-//   in:        rows x cols int32, row-major. Either quantized activations (cols = K), or the
-//              int32 product of projection() (cols = N): row r of the product comes from
-//              token r, so the same per-token inv_scale applies.
-//   inv_scale: rows floats, from quantize_activations
-//   out:       rows x cols floats, row-major
-//
-// On quantized activations this equals ActQuant's output bit for bit.
-void dequantize_activations(const int32_t *in, const float *inv_scale, float *out, int64_t rows,
-                            int64_t cols);
+// The same quantization with plain loops only, no SIMD intrinsics, on any CPU. Same results as
+// quantize_activations, bit for bit.
+void quantize_activations_scalar(const float* in, int8_t* out, float* inv_scale, int64_t rows,
+                                 int64_t cols);
+void quantize_activations_scalar(const c10::BFloat16* in, int8_t* out, float* inv_scale,
+                                 int64_t rows, int64_t cols);
 
 } // namespace quant
