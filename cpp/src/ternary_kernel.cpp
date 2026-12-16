@@ -31,6 +31,17 @@ void projection(const int8_t* input, const int8_t* weights, int32_t* output, int
     });
 }
 
+/**TODO:
+Implement ternary_linear(x, packed_weight, weight_scale):
+
+Allocate 64-byte-aligned scratch buffer q_buf (std::aligned_alloc) for [M, K] int8 activations
+
+Quantize all M rows via quantize_row_bf16_to_int8
+
+Parallelize [M, N] output tiles with #pragma omp parallel for collapse(2)
+
+Rescale float(dot) * act_scale[m] * weight_scale[n] in float32 and store as c10::BFloat16
+ */
 torch::Tensor kernel(const torch::Tensor& activations, const torch::Tensor& weights) {
     TORCH_CHECK(activations.device().is_cpu(), "Device must be CPU");
     TORCH_CHECK(weights.device().is_cpu(), "Device must be CPU");
