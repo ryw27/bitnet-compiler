@@ -7,7 +7,6 @@ from pathlib import Path
 
 import click
 import torch
-import torch.export as export
 from loguru import logger
 from transformers import AutoModel
 
@@ -62,9 +61,6 @@ def main(debug: bool) -> None:
 
     logger.info("Loading model from {}", MODEL_DIR)
     model = AutoModel.from_pretrained(MODEL_DIR, device_map="cpu").eval()
-
-    # logger.info("Packing projection weights on loaded model")
-    # compiler.pack_projection_weights(gm)
 
     logger.info("Running graph transform")
     model = compiler.graph_transform(model)
