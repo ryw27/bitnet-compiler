@@ -4,11 +4,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
-#include <vector>
 
 #include <immintrin.h>
-#include <omp.h>
 #include <torch/torch.h>
 
 constexpr int64_t DEFAULT_GRAIN_SIZE = at::internal::GRAIN_SIZE; // 32768
@@ -23,5 +20,3 @@ inline int64_t grain_size(int64_t operations) {
 // 3. Float32 rescaling and store as bfloat16
 torch::Tensor ternary_linear(const torch::Tensor& input, const torch::Tensor& weights,
                              const torch::Tensor& scale);
-
-// Quant steps
