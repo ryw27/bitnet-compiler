@@ -30,9 +30,8 @@ unset(CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH)
 Python_add_library(bitnet_ops MODULE WITH_SOABI
   cpp/src/packer.cpp
   cpp/src/quantization.cpp
-  cpp/src/parallel_kernel.cpp
-  cpp/src/avx_kernel.cpp
-  cpp/src/ternary_kernel.cpp
+  cpp/src/ternary_math.cpp
+  cpp/src/kernels.cpp
 )
 # Wire our cpp files with includes and PyTorch CMake build
 target_include_directories(bitnet_ops PRIVATE cpp/include)
