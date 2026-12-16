@@ -4,28 +4,24 @@
 #include <torch/extension.h>
 #include <torch/library.h>
 
-void projection(const int8_t* input, const int8_t* weights, int32_t* output, int64_t in_height,
-                int64_t in_width, int64_t w_height, int64_t w_width) {
-    int64_t out_width = w_width;
-    int64_t out_height = in_height;
-    at::parallel_for(0, out_width, bitnet::grain_size(out_width), [&](int64_t begin, int64_t end) {
+void projection(const int8_t* input, const uint8_t* packed_weights, int32_t* output, int64_t rows,
+                int64_t in_features, int64_t out_features) {
+    const int64_t bytes_per_row = in_features / 4;
+    at::parallel_for(0, out_features, bitnet::grain_size(out_features), [&](int64_t begin,
+                                                                           int64_t end) {
         for (int64_t j = begin; j < end; ++j) {
-            for (int64_t i = 0; i < out_height; ++i) {
+            const uint8_t* w_row = packed_weights + j * bytes_per_row;
+            for (int64_t i = 0; i < rows; ++i) {
+                const int8_t* x = input + i * in_features;
                 int32_t pvalue = 0;
-                for (int64_t k = 0; k < in_width; ++k) {
-                    int8_t weight_val = weights[j * in_width + k];
-                    switch (weight_val) {
-                    case 1:
-                        pvalue += input[i * in_width + k];
-                        break;
-                    case -1:
-                        pvalue -= input[i * in_width + k];
-                        break;
-                    case 0:
-                        break;
+                for (int64_t b = 0; b < bytes_per_row; ++b) {
+                    const uint8_t byte = w_row[b];
+                    for (int t = 0; t < 4; ++t) {
+                        const int32_t code = (byte >> (2 * t)) & 0b11;
+                        pvalue += ((code & 1) - (code >> 1)) * x[4 * b + t];
                     }
                 }
-                output[i * out_width + j] = pvalue;
+                output[i * out_features + j] = pvalue;
             }
         }
     });
@@ -52,10 +48,13 @@ torch::Tensor kernel(const torch::Tensor& activations, const torch::Tensor& weig
     TORCH_CHECK(activations.scalar_type() == torch::kFloat ||
                     activations.scalar_type() == torch::kBFloat16,
                 "Activations must be float32 or bfloat16");
-    TORCH_CHECK(weights.scalar_type() == torch::kInt8, "Weights must be int8");
+    TORCH_CHECK(weights.scalar_type() == torch::kUInt8,
+                "Weights must be packed uint8 from pack_weights");
 
     const int64_t cols = activations.size(-1);
-    TORCH_CHECK(weights.size(1) == cols, "in_features mismatch");
+    TORCH_CHECK(cols % 4 == 0, "in_features must be a multiple of 4");
+    TORCH_CHECK(weights.size(1) * 4 == cols, "in_features mismatch: packed weights hold ",
+                weights.size(1) * 4, " inputs per row, activations have ", cols);
 
     const int64_t out_cols = weights.size(0);
     std::vector<int64_t> out_shape = activations.sizes().vec();
@@ -76,8 +75,8 @@ torch::Tensor kernel(const torch::Tensor& activations, const torch::Tensor& weig
 
     quant::quantize_activations(float_activations.data_ptr<float>(), quantized.data_ptr<int8_t>(),
                                 inv_scale.data_ptr<float>(), rows, cols);
-    projection(quantized.data_ptr<int8_t>(), weights.data_ptr<int8_t>(),
-               product.data_ptr<int32_t>(), rows, cols, cols, out_cols);
+    projection(quantized.data_ptr<int8_t>(), weights.data_ptr<uint8_t>(),
+               product.data_ptr<int32_t>(), rows, cols, out_cols);
     // Row r of the product comes from token r, so it is scaled by that token's inv_scale.
     quant::dequantize_activations(product.data_ptr<int32_t>(), inv_scale.data_ptr<float>(),
                                   out.data_ptr<float>(), rows, out_cols);
