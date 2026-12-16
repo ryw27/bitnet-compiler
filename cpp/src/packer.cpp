@@ -5,29 +5,9 @@
 #include <torch/library.h>
 
 #include <cstdint>
-#include <iostream>
 #include <torch/torch.h>
 
-void print_tensor_info(const torch::Tensor& t, const std::string& name = "tensor") {
-    auto ptr = reinterpret_cast<std::uintptr_t>(t.data_ptr());
-
-    std::cout << "=== " << name << " ===\n"
-              << "  defined:        " << (t.defined() ? "true" : "false") << "\n"
-              << "  shape (sizes):  " << t.sizes() << "\n"
-              << "  strides:        " << t.strides() << "\n"
-              << "  dim / numel:    " << t.dim() << "D / " << t.numel() << " elements\n"
-              << "  dtype:          " << t.dtype() << " (" << t.element_size() << " bytes/elem)\n"
-              << "  total bytes:    " << t.nbytes() << " bytes\n"
-              << "  device:         " << t.device() << "\n"
-              << "  contiguous:     " << (t.is_contiguous() ? "true" : "false") << "\n"
-              << "  storage_offset: " << t.storage_offset() << "\n"
-              << "  requires_grad:  " << (t.requires_grad() ? "true" : "false") << "\n"
-              << "  data_ptr:       0x" << std::hex << ptr << std::dec
-              << " (64B aligned: " << ((ptr % 64 == 0) ? "yes" : "no") << ")\n"
-              << "==================\n";
-}
-
-uint8_t return_weight_bits(int raw_val) {
+static uint8_t return_weight_bits(int raw_val) {
     if (raw_val == 0) {
         return 0b00;
     } else if (raw_val == 1) {
