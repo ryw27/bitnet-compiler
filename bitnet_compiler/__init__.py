@@ -7,10 +7,11 @@ from pathlib import Path
 
 import click
 import torch
+import torch.export as export
 from loguru import logger
 from transformers import AutoModel
 
-import bitnet_compiler.bitlinear as bitlinear
+import bitnet_compiler.compiler as compiler
 
 # Disable Triton warning
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "0")
@@ -62,8 +63,8 @@ def main(debug: bool) -> None:
     logger.info("Loading model from {}", MODEL_DIR)
     model = AutoModel.from_pretrained(MODEL_DIR, device_map="cpu").eval()
 
-    logger.info("Packing projection weights on loaded model")
-    bitlinear.pack_projection_weights(model)
+    # logger.info("Packing projection weights on loaded model")
+    # compiler.pack_projection_weights(gm)
 
     logger.info("Running graph transform")
-    model = bitlinear.graph_transform(model)
+    model = compiler.graph_transform(model)
