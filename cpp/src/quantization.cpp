@@ -2,8 +2,11 @@
 
 #include <ATen/Parallel.h>
 #include <algorithm>
+#include <c10/core/ScalarType.h>
 #include <cmath>
 #include <immintrin.h>
+#include <torch/headeronly/util/BFloat16.h>
+#include <torch/types.h>
 
 namespace quant {
 namespace {
@@ -57,21 +60,23 @@ void dequantize_activations(const int32_t* in, const float* inv_scale, float* ou
 } // namespace quant
   //
 
+// AVX rewrite
+
 // TODO: Put outside namespace for now to separate it
 // TODO: For me the bfloat16 is not compiling for whatever reason
 // TODO: IDK if quantize_bfloat16_row_to_inti8 works yet
 // TODO: Check bitnet_compiler.py near line 126 for quant steps
 // TODO:
-__m512 load_bf16_as_f32(const c10::bfloat16* ptr) {
+__m512 load_bf16_as_f32(const c10::BFloat16* ptr) {
     // Load 256 bits max, 16 elements
-    __m256i bf16_256 = _mm256_loadu_si256(ptr);
+    __m256i bf16_256 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
     __m512i f32_512 = _mm512_cvtepu16_epi32(bf16_256);
 
     return _mm512_castsi512_ps(_mm512_slli_epi32(f32_512, 16));
 }
 
 // Quantize a row
-float quantize_bfloat16_row_to_int8(const c10::bfloat16* x_row, int8_t* out_row, int64_t K) {
+float quantize_bfloat16_row_to_int8(const c10::BFloat16* x_row, int8_t* out_row, int64_t K) {
     __m512 max_vec = _mm512_setzero_ps();
     for (int k = 0; k < K; k += 16) {
         __m512 cur_vec = _mm512_abs_ps(load_bf16_as_f32(x_row + k));
@@ -80,19 +85,27 @@ float quantize_bfloat16_row_to_int8(const c10::bfloat16* x_row, int8_t* out_row,
 
     // Get the absolute max for this row
     const float row_absmax = _mm512_reduce_max_ps(max_vec);
-    const float inv_scale = 127.0 / row_absmax;
+    // Match ActQuant: clamp max away from 0
+    const float inv_scale = 127.0f * (1.0f / std::max(row_absmax, 1e-5f));
 
     // Multiply inv scale with the x_row
     // Initalize a vector with all values as inv_scale
     __m512 inv_scale_vec = _mm512_set1_ps(inv_scale);
+    const __m512 vec_min = _mm512_set1_ps(-128.0f);
+    const __m512 vec_max = _mm512_set1_ps(127.0f);
 
     for (int k = 0; k < K; k += 16) {
         __m512 cur_vec = load_bf16_as_f32(x_row + k);
 
+        // Multiply
         cur_vec = _mm512_mul_ps(cur_vec, inv_scale_vec);
+        // Round
         cur_vec = _mm512_roundscale_ps(cur_vec, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        // Clamp
+        cur_vec = _mm512_min_ps(_mm512_max_ps(cur_vec, vec_min), vec_max);
 
-        __m512 i32 = _mm512_cvtps_epi32(cur_vec);
+        // Convert to INT8
+        __m512i i32 = _mm512_cvtps_epi32(cur_vec);
         __m128i i8 = _mm512_cvtepi32_epi8(i32);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out_row + k), i8);
     }
@@ -100,10 +113,32 @@ float quantize_bfloat16_row_to_int8(const c10::bfloat16* x_row, int8_t* out_row,
     return inv_scale;
 }
 
-torch::Tensor quantize_activations_bf16(const torch::Tensor& x) {
+std::tuple<torch::Tensor, torch::Tensor> quantize_activations_bf16(const torch::Tensor& x) {
     // TODO: I think we need to rewrite this to use AVX-512 first, parallelization after
     // TODO: Use the helper functions, go row by row
     // TODO: We can maybe paralellize over the rows
-    // const int64_t N = x.size(0);
-    // const int64_t K = x.size(1);
+
+    TORCH_CHECK(x.defined(), "quantize_activations_bf16: input must be defined");
+    TORCH_CHECK(x.device().is_cpu(), "quantize_activations_bf16: input must be on CPU");
+    TORCH_CHECK(x.dtype() == torch::kBFloat16,
+                "quantize_activations_bf16: expected BFloat16 input");
+    TORCH_CHECK(x.dim() >= 2, "quantize_activations_bf16: expected at least 2 dimensions [..., K]");
+
+    int64_t K = x.size(-1);
+    int64_t M = x.numel() / K;
+    TORCH_CHECK(M > 0, "quantize_activations_bf16: M must be positive");
+    TORCH_CHECK(K % 256 == 0, "quantize_activations_bf16: K must be a multiple of 256");
+
+    torch::Tensor quant_x = torch::empty(x.sizes(), x.options().dtype(torch::kInt8));
+    torch::Tensor act_scales = torch::empty({M}, x.options().dtype(torch::kFloat32));
+
+    const c10::BFloat16* x_ptr = x.data_ptr<c10::BFloat16>();
+    auto* q_ptr = quant_x.data_ptr<int8_t>();
+    auto* scale_ptr = act_scales.data_ptr<float>();
+
+    for (int64_t i = 0; i < M; i++) {
+        scale_ptr[i] = quantize_bfloat16_row_to_int8(x_ptr + i * K, q_ptr + i * K, K);
+    }
+
+    return {quant_x, act_scales};
 }
