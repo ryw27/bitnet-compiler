@@ -31,10 +31,16 @@ def make_inputs(num_inputs, num_outputs):
     weights = torch.randint(-1, 2, (num_outputs, num_inputs)).float()
     return activations, weights
 
+
+def pack(weights):
+    """Pack float ternary weights into the kernel's 2-bit uint8 format, as the compiler does."""
+    return torch.ops.bitnet_cpp.pack_weights(weights.to(torch.bfloat16).contiguous())
+
+
 def validate_correctness():
     for name, (num_inputs, num_outputs) in LAYER_SHAPES.items():
         activations, weights = make_inputs(num_inputs, num_outputs)
-        kernel_out = torch.ops.bitnet_cpp.ternary_linear(activations, weights)
+        kernel_out = torch.ops.bitnet_cpp.kernel(activations, pack(weights))
         stock_out = stock(activations, weights)
         torch.testing.assert_close(
             kernel_out, stock_out, rtol=1e-4, atol=1e-3,
@@ -45,17 +51,17 @@ def validate_correctness():
 
     zeros = torch.zeros_like(activations)
     torch.testing.assert_close(
-        torch.ops.bitnet_cpp.ternary_linear(zeros, weights),
+        torch.ops.bitnet_cpp.kernel(zeros, pack(weights)),
         torch.zeros(1, weights.size(0)),
         msg=lambda m: f"all-zero input: {m}",
     )
 
     try:
-        torch.ops.bitnet_cpp.ternary_linear(activations, weights * 2)
+        pack(weights * 2)
     except RuntimeError:
         pass
     else:
-        raise AssertionError("ternary_linear accepted non-ternary weights")
+        raise AssertionError("pack_weights accepted non-ternary weights")
 
     print("Correctness: all checks passed")
 
@@ -108,7 +114,7 @@ def bench_performance():
     for name, (num_inputs, num_outputs) in LAYER_SHAPES.items():
         activations, weights = make_inputs(num_inputs, num_outputs)
         ops = {
-            "ternary": (torch.ops.bitnet_cpp.ternary_linear, activations, weights),
+            "ternary": (torch.ops.bitnet_cpp.kernel, activations, pack(weights)),
             "fp32": (stock, activations, weights),
             "bf16": (stock, activations.to(torch.bfloat16), weights.to(torch.bfloat16)),
         }
