@@ -1,11 +1,145 @@
 #include "ternary_kernel.h"
 #include "quantization.h"
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <torch/extension.h>
 #include <torch/library.h>
+#include <vector>
+
+#if defined(__AVX512BW__) && defined(__BMI2__)
+#include <immintrin.h>
+#define BITNET_AVX512_PROJECTION 1
+
+namespace {
+
+constexpr int64_t kChunk = 64;     // int8 activations per zmm register
+constexpr int64_t kChunkBytes = 16; // packed bytes holding one chunk's 64 weights
+constexpr int kTileOut = 4;        // output features per tile
+constexpr int kTileRows = 4;       // tokens per tile
+// Per chunk an int16 lane changes by at most 2 * 128, so 64 chunks stay below 32767.
+constexpr int64_t kChunksPerFlush = 64;
+
+// One chunk's weights as bitmasks over its 64 activations: bit e of plus is set where
+// weight e is +1 (code 0b01), bit e of minus where it is -1 (code 0b10).
+struct ChunkMasks {
+    __mmask64 plus;
+    __mmask64 minus;
+};
+
+// Weight e of a chunk sits at bits 2e (+1 flag) and 2e+1 (-1 flag) of its 16 bytes.
+ChunkMasks decode_chunk(const uint8_t* bytes) {
+    uint64_t low, high;
+    std::memcpy(&low, bytes, 8);
+    std::memcpy(&high, bytes + 8, 8);
+    constexpr uint64_t kEven = 0x5555555555555555ULL;
+    constexpr uint64_t kOdd = kEven << 1;
+    return {_pext_u64(low, kEven) | (_pext_u64(high, kEven) << 32),
+            _pext_u64(low, kOdd) | (_pext_u64(high, kOdd) << 32)};
+}
+
+// output[row, out] for OUT output features starting at out0 and ROWS tokens starting at row0.
+// masks holds OUT consecutive rows of decoded weights, chunks entries each.
+template <int OUT, int ROWS>
+void projection_tile(const int8_t* input, const ChunkMasks* masks, int32_t* output, int64_t row0,
+                     int64_t out0, int64_t chunks, int64_t in_features, int64_t out_features) {
+    const __m512i ones8 = _mm512_set1_epi8(1);
+    const __m512i ones16 = _mm512_set1_epi16(1);
+    __m512i acc32[OUT][ROWS];
+    for (int o = 0; o < OUT; ++o) {
+        for (int r = 0; r < ROWS; ++r) acc32[o][r] = _mm512_setzero_si512();
+    }
+
+    for (int64_t c0 = 0; c0 < chunks; c0 += kChunksPerFlush) {
+        const int64_t c1 = std::min(chunks, c0 + kChunksPerFlush);
+        __m512i acc16[OUT][ROWS];
+        for (int o = 0; o < OUT; ++o) {
+            for (int r = 0; r < ROWS; ++r) acc16[o][r] = _mm512_setzero_si512();
+        }
+        for (int64_t c = c0; c < c1; ++c) {
+            __m512i x[ROWS];
+            for (int r = 0; r < ROWS; ++r) {
+                x[r] = _mm512_loadu_si512(input + (row0 + r) * in_features + c * kChunk);
+            }
+            for (int o = 0; o < OUT; ++o) {
+                const ChunkMasks m = masks[o * chunks + c];
+                for (int r = 0; r < ROWS; ++r) {
+                    // maddubs sums adjacent pairs of (1 * x) into int16: the sum of the
+                    // activations under +1 weights minus the sum under -1 weights.
+                    const __m512i plus =
+                        _mm512_maddubs_epi16(ones8, _mm512_maskz_mov_epi8(m.plus, x[r]));
+                    const __m512i minus =
+                        _mm512_maddubs_epi16(ones8, _mm512_maskz_mov_epi8(m.minus, x[r]));
+                    acc16[o][r] = _mm512_add_epi16(acc16[o][r], _mm512_sub_epi16(plus, minus));
+                }
+            }
+        }
+        for (int o = 0; o < OUT; ++o) {
+            for (int r = 0; r < ROWS; ++r) {
+                acc32[o][r] = _mm512_add_epi32(acc32[o][r], _mm512_madd_epi16(acc16[o][r], ones16));
+            }
+        }
+    }
+
+    for (int o = 0; o < OUT; ++o) {
+        for (int r = 0; r < ROWS; ++r) {
+            output[(row0 + r) * out_features + out0 + o] = _mm512_reduce_add_epi32(acc32[o][r]);
+        }
+    }
+}
+
+// Each task takes tiles of kTileOut output features, decodes their weights to masks once, and
+// reuses them for every token; within a tile each activation load serves kTileOut outputs.
+void projection_avx512(const int8_t* input, const uint8_t* packed_weights, int32_t* output,
+                       int64_t rows, int64_t in_features, int64_t out_features) {
+    const int64_t bytes_per_row = in_features / 4;
+    const int64_t chunks = in_features / kChunk;
+    const int64_t tiles = (out_features + kTileOut - 1) / kTileOut;
+    const int64_t work_per_tile = rows * in_features * kTileOut;
+    at::parallel_for(0, tiles, bitnet::grain_size(work_per_tile), [&](int64_t t0, int64_t t1) {
+        std::vector<ChunkMasks> masks(kTileOut * chunks);
+        for (int64_t t = t0; t < t1; ++t) {
+            const int64_t out0 = t * kTileOut;
+            const int64_t outs = std::min<int64_t>(kTileOut, out_features - out0);
+            for (int64_t o = 0; o < outs; ++o) {
+                const uint8_t* w_row = packed_weights + (out0 + o) * bytes_per_row;
+                for (int64_t c = 0; c < chunks; ++c) {
+                    masks[o * chunks + c] = decode_chunk(w_row + c * kChunkBytes);
+                }
+            }
+            if (outs == kTileOut) {
+                int64_t row = 0;
+                for (; row + kTileRows <= rows; row += kTileRows) {
+                    projection_tile<kTileOut, kTileRows>(input, masks.data(), output, row, out0,
+                                                         chunks, in_features, out_features);
+                }
+                for (; row < rows; ++row) {
+                    projection_tile<kTileOut, 1>(input, masks.data(), output, row, out0, chunks,
+                                                 in_features, out_features);
+                }
+            } else {
+                for (int64_t o = 0; o < outs; ++o) {
+                    for (int64_t row = 0; row < rows; ++row) {
+                        projection_tile<1, 1>(input, masks.data() + o * chunks, output, row,
+                                              out0 + o, chunks, in_features, out_features);
+                    }
+                }
+            }
+        }
+    });
+}
+
+} // namespace
+#endif
 
 void projection(const int8_t* input, const uint8_t* packed_weights, int32_t* output, int64_t rows,
                 int64_t in_features, int64_t out_features) {
+#ifdef BITNET_AVX512_PROJECTION
+    if (in_features % kChunk == 0) {
+        projection_avx512(input, packed_weights, output, rows, in_features, out_features);
+        return;
+    }
+#endif
     const int64_t bytes_per_row = in_features / 4;
     at::parallel_for(0, out_features, bitnet::grain_size(out_features), [&](int64_t begin,
                                                                            int64_t end) {

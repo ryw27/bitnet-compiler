@@ -15,6 +15,7 @@ LAYER_SHAPES = {
     "gate/up_proj": (2560, 6912),
     "down_proj": (6912, 2560),
 }
+TOKEN_COUNTS = (1, 128)  # 1: decoding one token; 128: a prompt, as in bench/model.py
 
 def load_kernel():
     library_dir = Path(__file__).resolve().parents[1] / "build"
@@ -26,8 +27,8 @@ def load_kernel():
     torch.ops.load_library(str(libraries[0]))
 
 
-def make_inputs(num_inputs, num_outputs):
-    activations = torch.randn(1, num_inputs)
+def make_inputs(num_inputs, num_outputs, rows=1):
+    activations = torch.randn(rows, num_inputs)
     weights = torch.randint(-1, 2, (num_outputs, num_inputs)).float()
     return activations, weights
 
@@ -38,14 +39,16 @@ def pack(weights):
 
 
 def validate_correctness():
-    for name, (num_inputs, num_outputs) in LAYER_SHAPES.items():
-        activations, weights = make_inputs(num_inputs, num_outputs)
-        kernel_out = torch.ops.bitnet_cpp.kernel(activations, pack(weights))
-        stock_out = stock(activations, weights)
-        torch.testing.assert_close(
-            kernel_out, stock_out, rtol=1e-4, atol=1e-3,
-            msg=lambda m: f"{name} ({num_inputs} -> {num_outputs}): {m}",
-        )
+    # 7 tokens: not a multiple of the kernel's 4-token tile
+    for rows in (1, 7, 128):
+        for name, (num_inputs, num_outputs) in LAYER_SHAPES.items():
+            activations, weights = make_inputs(num_inputs, num_outputs, rows)
+            kernel_out = torch.ops.bitnet_cpp.kernel(activations, pack(weights))
+            stock_out = stock(activations, weights)
+            torch.testing.assert_close(
+                kernel_out, stock_out, rtol=1e-4, atol=1e-3,
+                msg=lambda m: f"{name} ({num_inputs} -> {num_outputs}, {rows} tokens): {m}",
+            )
 
     activations, weights = make_inputs(*LAYER_SHAPES["k/v_proj"])
 
@@ -110,9 +113,12 @@ def summarize(times, activations, weights):
 def bench_performance():
     num_iterations = 200  # p99 needs enough samples to mean more than "the slowest call"
     results = []
-    print(f"{'layer':<14}{'op':<10}{'p50 ms':>10}{'p99 ms':>10}{'GOPS':>9}{'weight GB/s':>13}")
-    for name, (num_inputs, num_outputs) in LAYER_SHAPES.items():
-        activations, weights = make_inputs(num_inputs, num_outputs)
+    print(f"{'layer':<14}{'tokens':>7} {'op':<10}{'p50 ms':>10}{'p99 ms':>10}{'GOPS':>9}"
+          f"{'weight GB/s':>13}")
+    for rows, (name, (num_inputs, num_outputs)) in (
+        (r, shape) for r in TOKEN_COUNTS for shape in LAYER_SHAPES.items()
+    ):
+        activations, weights = make_inputs(num_inputs, num_outputs, rows)
         ops = {
             "ternary": (torch.ops.bitnet_cpp.kernel, activations, pack(weights)),
             "fp32": (stock, activations, weights),
@@ -121,7 +127,7 @@ def bench_performance():
         for op_name, (op, op_activations, op_weights) in ops.items():
             times = time_op(op, op_activations, op_weights, num_iterations)
             stats = summarize(times, op_activations, op_weights)
-            print(f"{name:<14}{op_name:<10}{stats['p50_ms']:>10.3f}{stats['p99_ms']:>10.3f}"
+            print(f"{name:<14}{rows:>7} {op_name:<10}{stats['p50_ms']:>10.3f}{stats['p99_ms']:>10.3f}"
                   f"{stats['gops']:>9.2f}{stats['weight_gbps']:>13.2f}")
             results.append({
                 "layer": name,
