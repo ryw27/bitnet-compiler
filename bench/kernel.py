@@ -26,8 +26,8 @@ def load_kernel():
     torch.ops.load_library(str(libraries[0]))
 
 
-def make_inputs(num_inputs, num_outputs):
-    activations = torch.randn(1, num_inputs)
+def make_inputs(num_inputs, num_outputs, rows=1):
+    activations = torch.randn(rows, num_inputs)
     weights = torch.randint(-1, 2, (num_outputs, num_inputs)).float()
     return activations, weights
 
@@ -135,6 +135,57 @@ def bench_performance():
             })
     return results
 
+PHASES = ("setup", "quantize", "projection", "rescale")
+
+
+def bench_phases():
+    """Where ternary_linear's time goes, per layer, at 1 token and 128 (bench/model.py's SEQ_LEN).
+
+    Phases are timed inside the C++ op. setup is weight_scale conversion and buffer allocation;
+    "other" is the rest of the wall time per call: argument checks and the Python to C++ call.
+    bf16 is the model's dtype.
+    """
+    num_iterations = 200
+    results = []
+    print(f"{'layer':<14}{'tokens':>7} {'dtype':<6}{'total ms':>10}"
+          + "".join(f"{p:>13}" for p in (*PHASES, "other")))
+    for rows in (1, 128):
+        for name, (num_inputs, num_outputs) in LAYER_SHAPES.items():
+            activations, weights = make_inputs(num_inputs, num_outputs, rows)
+            packed = pack(weights)
+            scale = torch.rand(num_outputs)
+            for dtype in (torch.bfloat16, torch.float32):
+                x = activations.to(dtype)
+                for _ in range(5):
+                    torch.ops.bitnet_cpp.ternary_linear(x, packed, scale)
+                torch.ops.bitnet_cpp.profile_stats()  # discard warm-up
+                torch.ops.bitnet_cpp.set_profiling(True)
+                begin = time.perf_counter()
+                for _ in range(num_iterations):
+                    torch.ops.bitnet_cpp.ternary_linear(x, packed, scale)
+                wall_ms = (time.perf_counter() - begin) * 1000 / num_iterations
+                torch.ops.bitnet_cpp.set_profiling(False)
+
+                calls, *phase_ns = torch.ops.bitnet_cpp.profile_stats().tolist()
+                phase_ms = {p: ns / calls / 1e6 for p, ns in zip(PHASES, phase_ns, strict=True)}
+                phase_ms["other"] = max(0.0, wall_ms - sum(phase_ms.values()))
+                dtype_name = str(dtype).removeprefix("torch.")
+                print(f"{name:<14}{rows:>7} {dtype_name:<6}{wall_ms:>10.3f}"
+                      + "".join(f"{ms:>8.3f} {ms / wall_ms:>4.0%}" for ms in phase_ms.values()))
+                results.append({
+                    "layer": name,
+                    "in_features": num_inputs,
+                    "out_features": num_outputs,
+                    "rows": rows,
+                    "dtype": dtype_name,
+                    "threads": torch.get_num_threads(),
+                    "iterations": num_iterations,
+                    "total_ms": wall_ms,
+                    **{f"{p}_ms": ms for p, ms in phase_ms.items()},
+                })
+    return results
+
+
 @torch.inference_mode()
 def main():
     torch.manual_seed(0)
@@ -142,12 +193,13 @@ def main():
     load_kernel()
     validate_correctness()
     save(bench_performance())
+    save(bench_phases(), prefix="kernel_phases")
 
 
-def save(results):
+def save(results, prefix="kernel"):
     results_dir = Path(__file__).resolve().parent / "results"
     results_dir.mkdir(exist_ok=True)
-    path = results_dir / f"kernel_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    path = results_dir / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.csv"
 
     with path.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=results[0].keys())
