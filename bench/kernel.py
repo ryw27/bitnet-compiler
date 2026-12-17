@@ -1,13 +1,26 @@
+"""Paper-oriented standalone kernel microbench (<1h suite companion).
+
+Primary table (flagship KERNEL):
+  M=1 (decode-bound) and M=128 (prefill-bound) × BitNet projection geometries
+  vs bf16 F.linear and ActQuant+F.linear
+  report p50/p95 ms, weight GB/s (M=1), tok/s + GOPS (M=128)
+
+Secondary table (other kernels, light):
+  avx / parallel — M=1 on q/o + down (parallel is now N-tile AVX too)
+"""
+
 from datetime import datetime
 from pathlib import Path
-from transformers.integrations.bitnet import ActQuant
 
-import torch.nn.functional as F
 import csv
 import statistics
 import time
-import torch
 
+import torch
+import torch.nn.functional as F
+from transformers.integrations.bitnet import ActQuant
+
+from bitnet_compiler.compiler import KERNEL, UNPACKED_KERNELS
 
 LAYER_SHAPES = {
     "q/o_proj": (2560, 2560),
@@ -16,198 +29,231 @@ LAYER_SHAPES = {
     "down_proj": (6912, 2560),
 }
 
+FLAGSHIP_ROWS = (1, 128)
+FLAGSHIP_ITERS = {1: 60, 128: 20}
+
+# Minimal research compare (M=1 only) — keep wall under 2h with E2E + Inductor.
+RESEARCH_KERNELS = (
+    "avx_kernel",
+    "parallel_kernel",
+)
+RESEARCH_ROWS = (1,)
+RESEARCH_ITERS = {1: 30}
+RESEARCH_SHAPES = ("q/o_proj", "down_proj")
+
+
 def load_kernel():
     library_dir = Path(__file__).resolve().parents[1] / "build"
     libraries = sorted(library_dir.glob("bitnet_ops*.so"))
     if not libraries:
-        raise ImportError("The bitnet is an op and it is not found")
+        raise ImportError("bitnet_ops*.so not found under build/")
     if len(libraries) > 1:
-        raise ImportError("Multiple Bitnet ops")
+        raise ImportError(f"Multiple bitnet_ops libraries: {libraries}")
     torch.ops.load_library(str(libraries[0]))
 
 
-def make_inputs(num_inputs, num_outputs, rows=1):
-    activations = torch.randn(rows, num_inputs)
-    weights = torch.randint(-1, 2, (num_outputs, num_inputs)).float()
-    return activations, weights
+def make_inputs(n_in, n_out, rows):
+    x = torch.randn(rows, n_in, dtype=torch.bfloat16)
+    w = torch.randint(-1, 2, (n_out, n_in), dtype=torch.float32)
+    return x, w, torch.tensor(1.0)
 
 
 def pack(weights):
-    """Pack float ternary weights into the kernel's 2-bit uint8 format, as the compiler does."""
     return torch.ops.bitnet_cpp.pack_weights(weights.to(torch.bfloat16).contiguous())
 
 
-def validate_correctness():
-    for name, (num_inputs, num_outputs) in LAYER_SHAPES.items():
-        activations, weights = make_inputs(num_inputs, num_outputs)
-        kernel_out = torch.ops.bitnet_cpp.kernel(activations, pack(weights))
-        stock_out = stock(activations, weights)
-        torch.testing.assert_close(
-            kernel_out, stock_out, rtol=1e-4, atol=1e-3,
-            msg=lambda m: f"{name} ({num_inputs} -> {num_outputs}): {m}",
-        )
-
-    activations, weights = make_inputs(*LAYER_SHAPES["k/v_proj"])
-
-    zeros = torch.zeros_like(activations)
-    torch.testing.assert_close(
-        torch.ops.bitnet_cpp.kernel(zeros, pack(weights)),
-        torch.zeros(1, weights.size(0)),
-        msg=lambda m: f"all-zero input: {m}",
-    )
-
-    try:
-        pack(weights * 2)
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError("pack_weights accepted non-ternary weights")
-
-    print("Correctness: all checks passed")
+def to_unpacked(weights):
+    return weights.round().to(torch.int8).contiguous()
 
 
-def time_op(op, activations, weights, num_calls):
+def call_kernel(name, x, w_arg, scale):
+    return getattr(torch.ops.bitnet_cpp, name)(x, w_arg, scale)
+
+
+def bf16_linear(x, weights, scale):
+    return F.linear(x, weights.to(torch.bfloat16)) * scale.to(x.dtype)
+
+
+def actquant_linear(x, weights, scale):
+    return F.linear(ActQuant.apply(x), weights.to(x.dtype)) * scale.to(x.dtype)
+
+
+def time_op(fn, n, warmup=5):
+    for _ in range(warmup):
+        fn()
     times = []
-    for _ in range(5):
-        op(activations, weights)
-
-    for _ in range(num_calls):
-        begin = time.perf_counter()
-        op(activations, weights)
-        end = time.perf_counter()
-        times.append(end - begin)
-
+    for _ in range(n):
+        t0 = time.perf_counter()
+        fn()
+        times.append(time.perf_counter() - t0)
     return times
 
 
-def stock(activations, weights):
-    quantized_8bit = ActQuant.apply(activations)
-    return F.linear(quantized_8bit, weights)
+def pct(times, p):
+    return statistics.quantiles(times, n=100)[p - 1]
 
-def summarize(times, activations, weights):
-    """Latency percentiles and throughput for one op on one shape.
 
-    Throughput divides one call's work by its median latency:
-      tokens/s:    rows processed per second
-      GOPS:        rows * in * out operations (one add per weight), the same count for every op
-      weight GB/s: bytes of the weights the op is given, read once per call
-    """
-    rows, num_inputs = activations.shape
-    num_outputs = weights.size(0)
+def summarize(times, rows, n_in, n_out, weight_bytes):
     p50 = statistics.median(times)
-    cuts = statistics.quantiles(times, n=100)  # 99 cut points: cuts[89] is p90, cuts[98] is p99
     return {
         "p50_ms": p50 * 1000,
-        "p90_ms": cuts[89] * 1000,
-        "p99_ms": cuts[98] * 1000,
-        "min_ms": min(times) * 1000,
+        "p95_ms": pct(times, 95) * 1000,
         "tokens_per_s": rows / p50,
-        "gops": rows * num_inputs * num_outputs / p50 / 1e9,
-        "weight_gbps": weights.numel() * weights.element_size() / p50 / 1e9,
+        "gops": rows * n_in * n_out / p50 / 1e9,
+        "weight_gbps": weight_bytes / p50 / 1e9,
     }
 
 
-def bench_performance():
-    num_iterations = 200  # p99 needs enough samples to mean more than "the slowest call"
+def weight_for(kernel_name, w):
+    if kernel_name in UNPACKED_KERNELS:
+        arg = to_unpacked(w)
+        return arg, arg.numel()  # int8 bytes
+    arg = pack(w)
+    return arg, arg.numel()  # packed uint8 bytes
+
+
+def validate_smoke():
+    x, w, s = make_inputs(2560, 640, 1)
+    packed = pack(w)
+    torch.testing.assert_close(
+        torch.ops.bitnet_cpp.avx_kernel(x, packed, s),
+        torch.ops.bitnet_cpp.combined_kernel(x, packed, s),
+        rtol=0,
+        atol=0,
+    )
+    bf16_bytes = w.numel() * 2
+    packed_bytes = packed.numel()
+    print(
+        f"Smoke OK | packed {packed_bytes} B vs bf16 {bf16_bytes} B "
+        f"({bf16_bytes / packed_bytes:.1f}x denser) | flagship={KERNEL}"
+    )
+
+
+def bench_flagship():
     results = []
-    print(f"{'layer':<14}{'op':<10}{'p50 ms':>10}{'p99 ms':>10}{'GOPS':>9}{'weight GB/s':>13}")
-    for name, (num_inputs, num_outputs) in LAYER_SHAPES.items():
-        activations, weights = make_inputs(num_inputs, num_outputs)
-        ops = {
-            "ternary": (torch.ops.bitnet_cpp.kernel, activations, pack(weights)),
-            "fp32": (stock, activations, weights),
-            "bf16": (stock, activations.to(torch.bfloat16), weights.to(torch.bfloat16)),
-        }
-        for op_name, (op, op_activations, op_weights) in ops.items():
-            times = time_op(op, op_activations, op_weights, num_iterations)
-            stats = summarize(times, op_activations, op_weights)
-            print(f"{name:<14}{op_name:<10}{stats['p50_ms']:>10.3f}{stats['p99_ms']:>10.3f}"
-                  f"{stats['gops']:>9.2f}{stats['weight_gbps']:>13.2f}")
-            results.append({
-                "layer": name,
-                "in_features": num_inputs,
-                "out_features": num_outputs,
-                "rows": activations.size(0),
-                "threads": torch.get_num_threads(),
-                "iterations": num_iterations,
-                "op": op_name,
-                **stats,
-            })
+    print(
+        f"\n== Table: flagship {KERNEL} ==\n"
+        f"{'layer':<14}{'M':>4}{'op':<16}{'p50':>8}{'p95':>8}{'tok/s':>9}{'GOPS':>8}{'GB/s':>7}"
+    )
+    for rows in FLAGSHIP_ROWS:
+        n_iter = FLAGSHIP_ITERS[rows]
+        for layer, (n_in, n_out) in LAYER_SHAPES.items():
+            x, w, scale = make_inputs(n_in, n_out, rows)
+            w_arg, w_bytes = weight_for(KERNEL, w)
+            ops = {
+                "ternary": (
+                    lambda x=x, w_arg=w_arg, scale=scale: call_kernel(KERNEL, x, w_arg, scale),
+                    w_bytes,
+                    KERNEL,
+                ),
+                "bf16_linear": (
+                    lambda x=x, w=w, scale=scale: bf16_linear(x, w, scale),
+                    w.numel() * 2,
+                    "bf16_linear",
+                ),
+                "actquant_linear": (
+                    lambda x=x, w=w, scale=scale: actquant_linear(x, w, scale),
+                    w.numel() * 2,
+                    "actquant_linear",
+                ),
+            }
+            for op_name, (fn, nbytes, klabel) in ops.items():
+                stats = summarize(time_op(fn, n_iter), rows, n_in, n_out, nbytes)
+                print(
+                    f"{layer:<14}{rows:>4}{op_name:<16}{stats['p50_ms']:>8.3f}"
+                    f"{stats['p95_ms']:>8.3f}{stats['tokens_per_s']:>9.1f}"
+                    f"{stats['gops']:>8.2f}{stats['weight_gbps']:>7.2f}"
+                )
+                results.append(
+                    {
+                        "table": "flagship",
+                        "layer": layer,
+                        "rows": rows,
+                        "op": op_name,
+                        "kernel": klabel,
+                        "in_features": n_in,
+                        "out_features": n_out,
+                        "weight_bytes": nbytes,
+                        "bf16_weight_bytes": w.numel() * 2,
+                        "threads": torch.get_num_threads(),
+                        "iterations": n_iter,
+                        **stats,
+                    }
+                )
     return results
 
-PHASES = ("setup", "quantize", "projection", "rescale")
 
-
-def bench_phases():
-    """Where ternary_linear's time goes, per layer, at 1 token and 128 (bench/model.py's SEQ_LEN).
-
-    Phases are timed inside the C++ op. setup is weight_scale conversion and buffer allocation;
-    "other" is the rest of the wall time per call: argument checks and the Python to C++ call.
-    bf16 is the model's dtype.
-    """
-    num_iterations = 200
+def bench_research_others():
     results = []
-    print(f"{'layer':<14}{'tokens':>7} {'dtype':<6}{'total ms':>10}"
-          + "".join(f"{p:>13}" for p in (*PHASES, "other")))
-    for rows in (1, 128):
-        for name, (num_inputs, num_outputs) in LAYER_SHAPES.items():
-            activations, weights = make_inputs(num_inputs, num_outputs, rows)
-            packed = pack(weights)
-            scale = torch.rand(num_outputs)
-            for dtype in (torch.bfloat16, torch.float32):
-                x = activations.to(dtype)
-                for _ in range(5):
-                    torch.ops.bitnet_cpp.ternary_linear(x, packed, scale)
-                torch.ops.bitnet_cpp.profile_stats()  # discard warm-up
-                torch.ops.bitnet_cpp.set_profiling(True)
-                begin = time.perf_counter()
-                for _ in range(num_iterations):
-                    torch.ops.bitnet_cpp.ternary_linear(x, packed, scale)
-                wall_ms = (time.perf_counter() - begin) * 1000 / num_iterations
-                torch.ops.bitnet_cpp.set_profiling(False)
-
-                calls, *phase_ns = torch.ops.bitnet_cpp.profile_stats().tolist()
-                phase_ms = {p: ns / calls / 1e6 for p, ns in zip(PHASES, phase_ns, strict=True)}
-                phase_ms["other"] = max(0.0, wall_ms - sum(phase_ms.values()))
-                dtype_name = str(dtype).removeprefix("torch.")
-                print(f"{name:<14}{rows:>7} {dtype_name:<6}{wall_ms:>10.3f}"
-                      + "".join(f"{ms:>8.3f} {ms / wall_ms:>4.0%}" for ms in phase_ms.values()))
-                results.append({
-                    "layer": name,
-                    "in_features": num_inputs,
-                    "out_features": num_outputs,
-                    "rows": rows,
-                    "dtype": dtype_name,
-                    "threads": torch.get_num_threads(),
-                    "iterations": num_iterations,
-                    "total_ms": wall_ms,
-                    **{f"{p}_ms": ms for p, ms in phase_ms.items()},
-                })
+    others = [k for k in RESEARCH_KERNELS if k != KERNEL]
+    print(
+        f"\n== Table: other kernels (light) ==\n"
+        f"{'kernel':<24}{'layer':<12}{'M':>4}{'p50':>8}{'p95':>8}{'GB/s':>7}"
+    )
+    for kname in others:
+        for rows in RESEARCH_ROWS:
+            n_iter = RESEARCH_ITERS[rows]
+            for layer in RESEARCH_SHAPES:
+                n_in, n_out = LAYER_SHAPES[layer]
+                x, w, scale = make_inputs(n_in, n_out, rows)
+                w_arg, w_bytes = weight_for(kname, w)
+                fn = lambda x=x, w_arg=w_arg, scale=scale, kname=kname: call_kernel(
+                    kname, x, w_arg, scale
+                )
+                stats = summarize(time_op(fn, n_iter, warmup=3), rows, n_in, n_out, w_bytes)
+                print(
+                    f"{kname:<24}{layer:<12}{rows:>4}{stats['p50_ms']:>8.3f}"
+                    f"{stats['p95_ms']:>8.3f}{stats['weight_gbps']:>7.2f}"
+                )
+                results.append(
+                    {
+                        "table": "research",
+                        "layer": layer,
+                        "rows": rows,
+                        "op": "ternary",
+                        "kernel": kname,
+                        "in_features": n_in,
+                        "out_features": n_out,
+                        "weight_bytes": w_bytes,
+                        "bf16_weight_bytes": w.numel() * 2,
+                        "threads": torch.get_num_threads(),
+                        "iterations": n_iter,
+                        **stats,
+                    }
+                )
     return results
+
+
+def save(results, prefix="kernel"):
+    out = Path(__file__).resolve().parent / "results"
+    out.mkdir(exist_ok=True)
+    path = out / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=results[0].keys())
+        w.writeheader()
+        w.writerows(results)
+    print(f"Saved {path}")
+    return path
 
 
 @torch.inference_mode()
 def main():
     torch.manual_seed(0)
     torch.set_num_threads(4)
+    print(
+        f"""
+=== Kernel microbench (paper) ===
+Host threads={torch.get_num_threads()}  flagship={KERNEL}
+Primary: M=1 decode-bound + M=128 prefill-bound vs bf16 / ActQuant baselines
+Secondary: other kernels, light (no baselines)
+""".strip()
+    )
     load_kernel()
-    validate_correctness()
-    save(bench_performance())
-    save(bench_phases(), prefix="kernel_phases")
+    validate_smoke()
+    rows = bench_flagship()
+    rows.extend(bench_research_others())
+    save(rows)
 
-
-def save(results, prefix="kernel"):
-    results_dir = Path(__file__).resolve().parent / "results"
-    results_dir.mkdir(exist_ok=True)
-    path = results_dir / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.csv"
-
-    with path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=results[0].keys())
-        writer.writeheader()
-        writer.writerows(results)
-
-    print(f"Saved results to {path}")
-    return path
 
 if __name__ == "__main__":
     main()

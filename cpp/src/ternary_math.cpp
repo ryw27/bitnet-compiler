@@ -1,10 +1,12 @@
 #include "ternary_math.h"
+#include "quantization.h"
 
 #include <ATen/Parallel.h>
 #include <ATen/TensorIterator.h>
 #include <algorithm>
 #include <cstring>
 #include <immintrin.h>
+#include <vector>
 
 // ----------------------- AVX helpers -------------------------------
 
@@ -135,6 +137,87 @@ void store_results(c10::BFloat16* dst, const float* src) {
     const __m128i shuf = _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1);
     bits = _mm_shuffle_epi8(bits, shuf);
     _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), bits);
+}
+
+// ----------------------- Parallel AVX GEMM -------------------------------
+
+static int64_t n_tile_grain(int64_t n_tiles) {
+    // Spread tiles across threads; keep chunks large enough to amortize dispatch.
+    const int64_t threads = std::max<int64_t>(1, static_cast<int64_t>(at::get_num_threads()));
+    return std::max<int64_t>(1, (n_tiles + threads * 4 - 1) / (threads * 4));
+}
+
+void ternary_gemm_avx_packed(const c10::BFloat16* x, const uint8_t* w, c10::BFloat16* out,
+                             float weight_scale, int64_t rows, int64_t in_features,
+                             int64_t out_features) {
+    const int64_t packed_width = in_features / 4;
+    const int64_t n_tiles = out_features / 4;
+
+    std::vector<int8_t> x_q(static_cast<size_t>(rows * in_features));
+    std::vector<float> act_inv(static_cast<size_t>(rows));
+
+    at::parallel_for(0, rows, /*grain_size=*/1, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            act_inv[static_cast<size_t>(r)] = quantize_row_bf16(
+                x + r * in_features, x_q.data() + r * in_features, in_features);
+        }
+    });
+
+    at::parallel_for(0, n_tiles, n_tile_grain(n_tiles), [&](int64_t t0, int64_t t1) {
+        for (int64_t t = t0; t < t1; ++t) {
+            const int64_t n = t * 4;
+            if (t + 1 < t1) {
+                _mm_prefetch(w + (n + 4) * packed_width, _MM_HINT_T0);
+            }
+            const uint8_t* w_tile = w + n * packed_width;
+            for (int64_t r = 0; r < rows; ++r) {
+                auto dots =
+                    ternary_dot(x_q.data() + r * in_features, w_tile, packed_width, in_features);
+                const float inv = act_inv[static_cast<size_t>(r)];
+                float vals[4];
+                for (int i = 0; i < 4; ++i) {
+                    vals[i] = static_cast<float>(dots[static_cast<size_t>(i)]) / inv * weight_scale;
+                }
+                store_results(out + r * out_features + n, vals);
+            }
+        }
+    });
+}
+
+void ternary_gemm_avx_unpacked(const c10::BFloat16* x, const int8_t* w, c10::BFloat16* out,
+                               float weight_scale, int64_t rows, int64_t in_features,
+                               int64_t out_features) {
+    const int64_t n_tiles = out_features / 4;
+
+    std::vector<int8_t> x_q(static_cast<size_t>(rows * in_features));
+    std::vector<float> act_inv(static_cast<size_t>(rows));
+
+    at::parallel_for(0, rows, /*grain_size=*/1, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            act_inv[static_cast<size_t>(r)] = quantize_row_bf16(
+                x + r * in_features, x_q.data() + r * in_features, in_features);
+        }
+    });
+
+    at::parallel_for(0, n_tiles, n_tile_grain(n_tiles), [&](int64_t t0, int64_t t1) {
+        for (int64_t t = t0; t < t1; ++t) {
+            const int64_t n = t * 4;
+            if (t + 1 < t1) {
+                _mm_prefetch(w + (n + 4) * in_features, _MM_HINT_T0);
+            }
+            const int8_t* w_tile = w + n * in_features;
+            for (int64_t r = 0; r < rows; ++r) {
+                auto dots = ternary_dot_unpacked(x_q.data() + r * in_features, w_tile, in_features,
+                                                 in_features);
+                const float inv = act_inv[static_cast<size_t>(r)];
+                float vals[4];
+                for (int i = 0; i < 4; ++i) {
+                    vals[i] = static_cast<float>(dots[static_cast<size_t>(i)]) / inv * weight_scale;
+                }
+                store_results(out + r * out_features + n, vals);
+            }
+        }
+    });
 }
 
 // ----------------------- Scalar helpers -------------------------------

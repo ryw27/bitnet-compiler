@@ -10,14 +10,14 @@ torch::Tensor avx_kernel(const torch::Tensor& input, const torch::Tensor& weight
 torch::Tensor avx_unpacked_kernel(const torch::Tensor& input, const torch::Tensor& weights,
                                   const torch::Tensor& scale);
 
-// Parallel + scalar. Packed uint8 weights [N, K/4], bf16 activations.
+// AVX-512 + parallel over output tiles (N/4). Packed uint8 weights [N, K/4].
 torch::Tensor parallel_kernel(const torch::Tensor& input, const torch::Tensor& weights,
                               const torch::Tensor& scale);
 
-// Parallel + scalar. Unpacked int8 weights [N, K] in {-1,0,+1}, bf16 activations.
+// AVX-512 + parallel over output tiles (N/4). Unpacked int8 weights [N, K].
 torch::Tensor parallel_unpacked_kernel(const torch::Tensor& input, const torch::Tensor& weights,
                                        const torch::Tensor& scale);
 
-// AVX-512 + parallel_for over rows. Packed uint8 weights [N, K/4], bf16 activations.
+// Flagship: same N-tile AVX parallel path as parallel_kernel.
 torch::Tensor combined_kernel(const torch::Tensor& input, const torch::Tensor& weights,
                               const torch::Tensor& scale);

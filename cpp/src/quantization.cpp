@@ -43,18 +43,7 @@ void quantize_parallel_bf16(const c10::BFloat16* in, int8_t* out, float* inv_sca
                             int64_t cols) {
     at::parallel_for(0, rows, /*grain_size=*/1, [&](int64_t r0, int64_t r1) {
         for (int64_t r = r0; r < r1; ++r) {
-            const c10::BFloat16* x = in + r * cols;
-            float absmax = 0.0f;
-            for (int64_t c = 0; c < cols; ++c) {
-                absmax = std::max(absmax, std::abs(static_cast<float>(x[c])));
-            }
-            const float s = kQMax * (1.0f / std::max(absmax, kMinAbs));
-            int8_t* q = out + r * cols;
-            for (int64_t c = 0; c < cols; ++c) {
-                q[c] = static_cast<int8_t>(
-                    std::clamp(std::nearbyint(static_cast<float>(x[c]) * s), kQMin, kQMax));
-            }
-            inv_scale[r] = s;
+            inv_scale[r] = quantize_row_bf16(in + r * cols, out + r * cols, cols);
         }
     });
 }

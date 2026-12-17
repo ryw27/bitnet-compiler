@@ -29,10 +29,47 @@ UNPACKED_KERNELS = {"avx_unpacked_kernel", "parallel_unpacked_kernel"}
 
 
 def prepare_weight(weight: torch.Tensor) -> torch.Tensor:
-    """Pack weights if necessary"""
+    """Match KERNEL ABI: packed uint8 [N, K/4], or unpacked int8 [N, K] in {-1,0,+1}."""
     if KERNEL in UNPACKED_KERNELS:
         return weight.to(torch.float32).round().to(torch.int8).contiguous()
     return torch.ops.bitnet_cpp.pack_weights(weight)
+
+
+class KernelBitLinear(nn.Module):
+    """Drop-in AutoBitLinear replacement that keeps HF forward (incl. KV-cache) intact."""
+
+    def __init__(self, weight: torch.Tensor, weight_scale: torch.Tensor):
+        super().__init__()
+        with torch.no_grad():
+            packed = prepare_weight(weight.detach().contiguous())
+            scale = weight_scale.detach().float().reshape(-1)
+            if scale.numel() != 1:
+                raise ValueError(f"expected scalar weight_scale, got shape {tuple(scale.shape)}")
+        self.register_buffer("weight", packed)
+        self.register_buffer("scale", scale)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return bitlinear(x, self.weight, self.scale)
+
+
+def install_kernels(model: nn.Module) -> int:
+    """Replace OP_TARGETS AutoBitLinear modules in-place. Returns how many were swapped."""
+    replaced = 0
+    for name, mod in list(model.named_modules()):
+        short = name.rsplit(".", 1)[-1]
+        if short not in OP_TARGETS or not hasattr(mod, "weight") or not hasattr(mod, "weight_scale"):
+            continue
+        parent_name, _, child = name.rpartition(".")
+        parent = model.get_submodule(parent_name) if parent_name else model
+        setattr(parent, child, KernelBitLinear(mod.weight, mod.weight_scale))
+        replaced += 1
+    logger.info(
+        "Installed {} KernelBitLinear modules ({}, {})",
+        replaced,
+        KERNEL,
+        "unpacked int8" if KERNEL in UNPACKED_KERNELS else "packed uint8",
+    )
+    return replaced
 
 
 def show_node(node):
@@ -47,7 +84,7 @@ def show_node(node):
 
 @torch.library.custom_op("bitnet::bitlinear", mutates_args=())
 def bitlinear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Dispatch to KERNEL"""
+    """Dispatch to KERNEL. Weight ABI follows KERNEL (packed uint8 or unpacked int8)."""
     result = getattr(torch.ops.bitnet_cpp, KERNEL)(x.contiguous(), weight, scale)
     return result
 
