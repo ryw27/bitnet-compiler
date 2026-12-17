@@ -215,7 +215,10 @@ torch::Tensor parallel_unpacked_kernel(const torch::Tensor& input, const torch::
 }
 
 // ----------------------- combined_kernel -------------------------------
-// Same as avx_kernel, but parallel_for over rows.
+// Same as avx_kernel, but parallel: rows are quantized in parallel, then the output features are
+// split across threads in blocks of 4, each block covering every row. Splitting over outputs (not
+// rows) keeps all threads busy in decode, where there is one row; within a block, each weight
+// block is reused for every row while it is in cache.
 torch::Tensor combined_kernel(const torch::Tensor& input, const torch::Tensor& weights,
                               const torch::Tensor& scale) {
     TORCH_CHECK(input.device().is_cpu() && weights.device().is_cpu() && scale.device().is_cpu(),
@@ -243,22 +246,32 @@ torch::Tensor combined_kernel(const torch::Tensor& input, const torch::Tensor& w
     const auto* w_ptr = weights.data_ptr<uint8_t>();
     auto* out_ptr = out.data_ptr<c10::BFloat16>();
 
+    std::vector<int8_t> x_q(static_cast<size_t>(num_rows * in_features));
+    std::vector<float> act_scale(static_cast<size_t>(num_rows));
     at::parallel_for(0, num_rows, 1, [&](int64_t row0, int64_t row1) {
-        std::vector<int8_t> x_q(static_cast<size_t>(in_features));
         for (int64_t row = row0; row < row1; ++row) {
-            const float act_scale =
-                quantize_row_bf16(x_ptr + row * in_features, x_q.data(), in_features);
+            act_scale[row] = quantize_row_bf16(x_ptr + row * in_features,
+                                               x_q.data() + row * in_features, in_features);
+        }
+    });
 
-            for (int64_t n = 0; n < out_features; n += 4) {
-                // Speculative prefetch, trying it out
-                if (n + 8 <= out_features) {
-                    _mm_prefetch(w_ptr + (n + 4) * packed_width, _MM_HINT_T0);
-                }
+    // Enough 4-output blocks per chunk that a chunk is worth handing to a thread
+    const int64_t num_blocks = out_features / 4;
+    const int64_t block_work = 4 * in_features * num_rows;
+    const int64_t grain = std::max<int64_t>(1, at::internal::GRAIN_SIZE / block_work);
+    at::parallel_for(0, num_blocks, grain, [&](int64_t block0, int64_t block1) {
+        for (int64_t block = block0; block < block1; ++block) {
+            const int64_t n = block * 4;
+            // Speculative prefetch, trying it out
+            if (n + 8 <= out_features) {
+                _mm_prefetch(w_ptr + (n + 4) * packed_width, _MM_HINT_T0);
+            }
+            for (int64_t row = 0; row < num_rows; ++row) {
                 float vals[4];
-                auto dots =
-                    ternary_dot(x_q.data(), w_ptr + n * packed_width, packed_width, in_features);
+                auto dots = ternary_dot(x_q.data() + row * in_features, w_ptr + n * packed_width,
+                                        packed_width, in_features);
                 for (int t = 0; t < 4; ++t) {
-                    vals[t] = static_cast<float>(dots[t]) / act_scale * w_scale;
+                    vals[t] = static_cast<float>(dots[t]) / act_scale[row] * w_scale;
                 }
                 store_results(out_ptr + row * out_features + n, vals);
             }
