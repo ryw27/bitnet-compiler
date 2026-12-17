@@ -45,3 +45,12 @@ ignore = [
 
 [dependency-groups]
 dev = ["mypy>=2.4.1", "ruff"]
+
+# CPU-only Torch so CMake/configure does not need the CUDA toolkit (nvcc).
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true

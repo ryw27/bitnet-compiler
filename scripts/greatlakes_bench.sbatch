@@ -12,8 +12,7 @@
 set -euo pipefail
 
 # gcc 13: the default gcc 8.5 can't build C++20, which PyTorch's runtime compiler also needs.
-# cuda: the CUDA build of PyTorch asks for nvcc when CMake configures.
-module load gcc/13.2.0 cmake/4.0.3 cuda/13.2.1
+module load gcc/13.2.0 cmake/4.0.3
 export OMP_NUM_THREADS=4 TRANSFORMERS_VERBOSITY=error HF_HUB_DISABLE_PROGRESS_BARS=1
 
 echo "== node"

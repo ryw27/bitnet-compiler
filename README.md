@@ -7,7 +7,7 @@ TODO
 
 ## Build
 
-Linux configure needs the CUDA 13.2 toolkit (`nvcc`). On WSL, install `cuda-toolkit-13-2` only.
+Torch is the CPU-only wheel
 
 Mac configure needs Homebrew libomp: `brew install libomp`.
 
