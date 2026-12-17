@@ -22,6 +22,12 @@ lscpu | grep "Model name"
 grep -o 'avx512[a-z_]*' /proc/cpuinfo | sort -u | tr '\n' ' '
 echo
 
+# Baseline, independent of our build. Set up once with scripts/greatlakes_bitnetcpp_setup.sh.
+if [[ -x ~/BitNet/build/bin/llama-bench ]]; then
+    echo "== bitnet.cpp"
+    .venv/bin/python bench/bitnetcpp.py ~/BitNet || echo "bench/bitnetcpp.py failed (exit $?)"
+fi
+
 # Build here, not on the login node: -march=native targets the CPU that does the build.
 echo "== build"
 rm -rf build-node

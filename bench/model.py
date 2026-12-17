@@ -143,7 +143,10 @@ def main():
     ops = {"stock": stock(model), "compiled": compile_model(model)}
     validate_correctness(ops["stock"], ops["compiled"])
     save(bench_performance(ops))
-    save(bench_phases(ops["compiled"]), prefix="model_phases")
+    if hasattr(torch.ops.bitnet_cpp, "profile_stats"):
+        save(bench_phases(ops["compiled"]), prefix="model_phases")
+    else:
+        print("Skipping the time split: the C++ library has no profiling ops (profile_stats)")
 
 
 def save(results, prefix="model"):
