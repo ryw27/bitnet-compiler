@@ -25,6 +25,14 @@ QUANT_OP_ORDER: list = [
 ]
 # avx_kernel | avx_unpacked_kernel | parallel_kernel | parallel_unpacked_kernel | combined_kernel
 KERNEL = "combined_kernel"
+UNPACKED_KERNELS = {"avx_unpacked_kernel", "parallel_unpacked_kernel"}
+
+
+def prepare_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Pack weights if necessary"""
+    if KERNEL in UNPACKED_KERNELS:
+        return weight.to(torch.float32).round().to(torch.int8).contiguous()
+    return torch.ops.bitnet_cpp.pack_weights(weight)
 
 
 def show_node(node):
@@ -39,7 +47,7 @@ def show_node(node):
 
 @torch.library.custom_op("bitnet::bitlinear", mutates_args=())
 def bitlinear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Register custom kernel. `weight` is the packed uint8 [N, K/4] output of pack_weights."""
+    """Dispatch to KERNEL"""
     result = getattr(torch.ops.bitnet_cpp, KERNEL)(x.contiguous(), weight, scale)
     return result
 
@@ -83,17 +91,16 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
         # Trace the quantization back to its source, no need to delete since eliminate_dead_code will handle those deletions, the quant is a separate component in the graph now
         raw_input = find_fake_quant_input(node)
 
-        # Pack weights
         with torch.no_grad():
-            packed_tensor = torch.ops.bitnet_cpp.pack_weights(param_map[weight.name])
-        buf_name = f"packed_{weight.name}"
-        gm.register_buffer(buf_name, packed_tensor)
+            kernel_weight = prepare_weight(param_map[weight.name])
+        buf_name = f"kernel_{weight.name}"
+        gm.register_buffer(buf_name, kernel_weight)
 
         with gm.graph.inserting_before(mul_node):
-            packed_weight_node = gm.graph.get_attr(buf_name)
+            weight_node = gm.graph.get_attr(buf_name)
             new_node = gm.graph.call_function(
                 torch.ops.bitnet.bitlinear.default,
-                args=(raw_input, packed_weight_node, scale),
+                args=(raw_input, weight_node, scale),
             )
 
         mul_node.replace_all_uses_with(new_node)
@@ -104,7 +111,12 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
     gm.graph.eliminate_dead_code()
     gm.graph.lint()
     gm.recompile()
-    logger.info("Replaced and packed {} projections with custom kernel", replaced)
+    logger.info(
+        "Replaced {} projections with {} ({})",
+        replaced,
+        KERNEL,
+        "unpacked int8" if KERNEL in UNPACKED_KERNELS else "packed uint8",
+    )
     return gm
 
 
