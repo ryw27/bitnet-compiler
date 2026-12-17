@@ -44,6 +44,10 @@ echo "== kernel"
 echo "== model"
 .venv/bin/python bench/model.py || echo "bench/model.py failed (exit $?)"
 
+echo "== generate"
+# Prefill and decode with a static KV cache, at 128 and 1024 prompt tokens
+.venv/bin/python bench/generate.py || echo "bench/generate.py failed (exit $?)"
+
 echo "== perf"
 # Hardware counters, in runs separate from the timing above
 .venv/bin/python bench/perf.py || echo "bench/perf.py failed (exit $?)"

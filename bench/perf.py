@@ -8,7 +8,9 @@ bench/model.py's timed loop starts and off again when it ends (perf's --control 
 packing, compiling and the correctness check aren't counted.
 
 bitnet.cpp: llama-bench can't switch the counters itself, so it runs twice, with 1 and with 1 + N
-timed passes; the difference, divided by N, is N passes without loading or warm-up.
+timed passes; the difference, divided by N, is N passes without loading or warm-up. Its decode is
+counted from an empty context (depth 0): with a prompt in the cache, llama-bench would also run
+that prompt's prefill inside every pass.
 
 Counts are user space only (:u): Great Lakes allows nothing more (perf_event_paranoid 2), so time
 in the kernel (page faults, system calls) is left out. There are more events than hardware
@@ -25,6 +27,7 @@ import time
 from pathlib import Path
 
 import bitnetcpp
+import generate
 import model
 
 EVENTS = [
@@ -119,7 +122,8 @@ def perf_bitnetcpp(bitnet_dir, config, prompt, gen):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "perf.csv"
             command = [*perf_command(out), "--",
-                       *bitnetcpp.llama_bench_command(bitnet_dir, prompt, gen, repetitions)]
+                       *bitnetcpp.llama_bench_command(bitnet_dir, prompt, gen,
+                                                       repetitions=repetitions)]
             begin = time.perf_counter()
             subprocess.run(command, check=True, capture_output=True)
             wall_s = time.perf_counter() - begin
@@ -160,7 +164,7 @@ def main():
 
     if not args.no_bitnetcpp and (args.bitnet_dir / "build/bin/llama-bench").exists():
         show(perf_bitnetcpp(args.bitnet_dir, "bitnet.cpp/prefill", model.SEQ_LEN, 0))
-        show(perf_bitnetcpp(args.bitnet_dir, "bitnet.cpp/decode", 0, bitnetcpp.GEN_TOKENS))
+        show(perf_bitnetcpp(args.bitnet_dir, "bitnet.cpp/decode", 0, generate.GEN_TOKENS))
     for config in args.only or model.CONFIGS:
         row = perf_config(config)
         if row is not None:
