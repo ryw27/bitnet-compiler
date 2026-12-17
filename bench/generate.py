@@ -239,16 +239,18 @@ def show(rows):
               f"{r['cpu_utilization']:>6.2f}{agreement:>8}", flush=True)
 
 
-def save(rows, prefix="generate"):
+def save(rows, prefix="generate", path=None):
+    """Write rows as CSV, to a new timestamped file unless path is given. Returns the path."""
     results_dir = Path(__file__).resolve().parent / "results"
     results_dir.mkdir(exist_ok=True)
-    path = results_dir / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    path = path or results_dir / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.csv"
     columns = list(dict.fromkeys(key for row in rows for key in row))
     with path.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=columns, restval="")
         writer.writeheader()
         writer.writerows(rows)
     print(f"Saved results to {path}")
+    return path
 
 
 @torch.inference_mode()
@@ -267,16 +269,17 @@ def main():
             show(rows)
         return
 
-    rows = []
+    rows, path = [], None
     for config in args.only or DEFAULT_CONFIGS:
         new_rows = run_in_subprocess(config)
         if new_rows:
             show(new_rows)
         rows += new_rows
+        if rows:  # after every configuration, so a job that runs out of time keeps its results
+            gate(rows)
+            path = save(rows, path=path)
     if rows:
-        gate(rows)
         show(rows)
-        save(rows)
 
 
 if __name__ == "__main__":
