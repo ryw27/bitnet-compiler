@@ -1,16 +1,20 @@
 """Benchmark bitnet.cpp (github.com/microsoft/BitNet) the same way bench/model.py benchmarks our
-compiled model, as a baseline. Writes bench/results/model_bitnetcpp_<time>.csv, with the same
-columns as model_*.csv and op "bitnet.cpp".
+configurations, as a baseline. Writes bench/results/model_bitnetcpp_<time>.csv, with
+bench/model.py's columns.
 
   python bench/bitnetcpp.py [BITNET_DIR]      default: $BITNET_CPP_DIR, else ~/BitNet
 
-Kept consistent with bench/model.py: same prompt length (SEQ_LEN), threads, number of timed
-passes, and summarize() for the statistics. llama-bench processes the 128-token prompt as one
-batch and times each pass without model loading, like our forward-pass timing, and does one
-untimed warm-up pass first.
+Two rows:
+  bitnet.cpp/prefill  the 128-token prompt as one batch, like bench/model.py's passes. Its p50 is
+                      the time to first token, less sampling the token (negligible)
+  bitnet.cpp/decode   generating 128 tokens one at a time with a KV cache; latencies are per
+                      token. Ours can't decode yet (no KV cache), so nothing compares with it
+
+Kept consistent with bench/model.py: same prompt length, threads, number of timed passes, and
+summarize(). llama-bench times each pass without model loading and does an untimed warm-up first.
 
 Not the same: bitnet.cpp is its own C++ runtime (llama.cpp) with its own ternary kernels and
-activation quantization, and its forward pass includes the output layer, which ours stops before.
+activation quantization, and stores its embedding/output matrix at its own precision.
 """
 
 import json
@@ -23,45 +27,55 @@ import torch
 
 import model
 
-NUM_ITERATIONS = 10  # as in bench/model.py's bench_performance
-THREADS = 4  # as in bench/model.py's main
+GEN_TOKENS = 128
 GGUF = "models/BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf"
 
 
-def run_llama_bench(bitnet_dir):
-    """Seconds per 128-token forward pass, one entry per timed pass."""
-    command = [
+def llama_bench_command(bitnet_dir, prompt, gen, repetitions=model.NUM_ITERATIONS):
+    return [
         str(bitnet_dir / "build" / "bin" / "llama-bench"),
         "-m", str(bitnet_dir / GGUF),
-        "-p", str(model.SEQ_LEN),  # prompt processing only: one 128-token forward pass
-        "-n", "0",  # no token generation
-        "-t", str(THREADS),
-        "-r", str(NUM_ITERATIONS),
+        "-p", str(prompt),
+        "-n", str(gen),
+        "-t", str(model.THREADS),
+        "-r", str(repetitions),
         "-o", "json",
     ]
-    output = subprocess.run(command, check=True, capture_output=True, text=True).stdout
-    (result,) = json.loads(output)
-    return [ns / 1e9 for ns in result["samples_ns"]], result
 
 
 def main():
     bitnet_dir = Path(sys.argv[1] if len(sys.argv) > 1
                       else os.environ.get("BITNET_CPP_DIR", Path.home() / "BitNet"))
-    times, raw = run_llama_bench(bitnet_dir)
-    # summarize() only uses input_ids for its token count
-    stats = model.summarize(times, torch.empty(1, model.SEQ_LEN))
-
+    command = llama_bench_command(bitnet_dir, model.SEQ_LEN, GEN_TOKENS)
+    results = json.loads(subprocess.run(command, check=True, capture_output=True,
+                                        text=True).stdout)
+    raw = results[0]
     print(f"bitnet.cpp {raw['build_commit']} ({raw['model_type']}), {raw['cpu_info']}")
-    print(f"{'op':<10}{'p50 ms':>10}{'p90 ms':>10}{'tokens/s':>10}")
-    print(f"{'bitnet.cpp':<10}{stats['p50_ms']:>10.1f}{stats['p90_ms']:>10.1f}"
-          f"{stats['tokens_per_s']:>10.1f}")
-    model.save([{
-        "seq_len": model.SEQ_LEN,
-        "threads": raw["n_threads"],
-        "iterations": len(times),
-        "op": "bitnet.cpp",
-        **stats,
-    }], prefix="model_bitnetcpp")
+
+    rows = []
+    for result in results:
+        prefill = result["n_prompt"] > 0
+        if prefill:
+            config, tokens = "bitnet.cpp/prefill", result["n_prompt"]
+            times = [ns / 1e9 for ns in result["samples_ns"]]  # per pass
+        else:
+            config, tokens = "bitnet.cpp/decode", result["n_gen"]
+            times = [ns / 1e9 / tokens for ns in result["samples_ns"]]  # per token
+        # summarize() only uses its second argument's size: the tokens in one timed unit
+        stats = model.summarize(times, torch.empty(tokens if prefill else 1))
+        rows.append({
+            "config": config,
+            "backend": "bitnet.cpp",
+            "linear": "i2_s",
+            "seq_len": tokens,
+            "threads": result["n_threads"],
+            "iterations": len(times),
+            "ttft_ms": stats["p50_ms"] if prefill else "",
+            **stats,
+        })
+        print(f"{config:<20}p50 {stats['p50_ms']:>8.1f} ms  p99 {stats['p99_ms']:>8.1f} ms  "
+              f"{stats['tokens_per_s']:>7.1f} tokens/s")
+    model.save(rows, prefix="model_bitnetcpp")
 
 
 if __name__ == "__main__":

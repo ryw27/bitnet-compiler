@@ -6,10 +6,11 @@
 #SBATCH --nodes=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
-#SBATCH --time=01:00:00
+#SBATCH --time=04:00:00
 #SBATCH --output=bench-%j.log
 
 set -euo pipefail
+# 4 hours: the scalar kernels take minutes per forward pass, and bench/perf.py runs everything again
 
 # gcc 13: the default gcc 8.5 can't build C++20, which PyTorch's runtime compiler also needs.
 # cuda: the CUDA build of PyTorch asks for nvcc when CMake configures.
@@ -38,8 +39,11 @@ rm -f build/bitnet_ops*.so
 cp build-node/bitnet_ops*.so build/
 
 echo "== kernel"
-.venv/bin/python bench/kernel.py
+.venv/bin/python bench/kernel.py || echo "bench/kernel.py failed (exit $?)"
 
 echo "== model"
-# bench/model.py's correctness tolerance (atol 1e-3) has failed on Great Lakes; keep the log going.
 .venv/bin/python bench/model.py || echo "bench/model.py failed (exit $?)"
+
+echo "== perf"
+# Hardware counters, in runs separate from the timing above
+.venv/bin/python bench/perf.py || echo "bench/perf.py failed (exit $?)"
