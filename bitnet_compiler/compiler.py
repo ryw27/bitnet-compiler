@@ -23,9 +23,14 @@ QUANT_OP_ORDER: list = [
     ("To", torch.ops.aten.to.dtype),
     ("Mul", torch.ops.aten.mul.Tensor),
 ]
-# avx_kernel | avx_unpacked_kernel | parallel_kernel | parallel_unpacked_kernel | combined_kernel
+# avx_kernel | avx_unpacked_kernel | parallel_kernel | parallel_unpacked_kernel |
+# parallel_only_kernel | parallel_only_unpacked_kernel | combined_kernel
 KERNEL = "combined_kernel"
-UNPACKED_KERNELS = {"avx_unpacked_kernel", "parallel_unpacked_kernel"}
+UNPACKED_KERNELS = {
+    "avx_unpacked_kernel",
+    "parallel_unpacked_kernel",
+    "parallel_only_unpacked_kernel",
+}
 
 
 def prepare_weight(weight: torch.Tensor) -> torch.Tensor:

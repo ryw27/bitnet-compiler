@@ -18,6 +18,15 @@ torch::Tensor parallel_kernel(const torch::Tensor& input, const torch::Tensor& w
 torch::Tensor parallel_unpacked_kernel(const torch::Tensor& input, const torch::Tensor& weights,
                                        const torch::Tensor& scale);
 
+// Parallelism only (no SIMD): scalar unpack + at::parallel_for over N.
+torch::Tensor parallel_only_kernel(const torch::Tensor& input, const torch::Tensor& weights,
+                                   const torch::Tensor& scale);
+
+// Parallelism only (no SIMD), unpacked int8 weights.
+torch::Tensor parallel_only_unpacked_kernel(const torch::Tensor& input,
+                                            const torch::Tensor& weights,
+                                            const torch::Tensor& scale);
+
 // Flagship: same N-tile AVX parallel path as parallel_kernel.
 torch::Tensor combined_kernel(const torch::Tensor& input, const torch::Tensor& weights,
                               const torch::Tensor& scale);

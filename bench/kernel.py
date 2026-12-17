@@ -1,12 +1,8 @@
-"""Paper-oriented standalone kernel microbench (<1h suite companion).
+"""Kernel microbench: flagship vs baselines + full kernel ablation.
 
-Primary table (flagship KERNEL):
-  M=1 (decode-bound) and M=128 (prefill-bound) × BitNet projection geometries
-  vs bf16 F.linear and ActQuant+F.linear
-  report p50/p95 ms, weight GB/s (M=1), tok/s + GOPS (M=128)
-
-Secondary table (other kernels, light):
-  avx / parallel — M=1 on q/o + down (parallel is now N-tile AVX too)
+Ablation covers every registered packed/unpacked kernel. Scalar parallel_only
+is capped: a probe call over SLOW_CALL_S skips that (kernel, M) config, and the
+whole ablation aborts if it burns ABLATION_BUDGET_S.
 """
 
 from datetime import datetime
@@ -32,14 +28,21 @@ LAYER_SHAPES = {
 FLAGSHIP_ROWS = (1, 128)
 FLAGSHIP_ITERS = {1: 60, 128: 20}
 
-# Minimal research compare (M=1 only) — keep wall under 2h with E2E + Inductor.
-RESEARCH_KERNELS = (
+# All kernels we ship (ternary-only ablation; no bf16 baselines here).
+ABLATION_KERNELS = (
     "avx_kernel",
+    "avx_unpacked_kernel",
     "parallel_kernel",
+    "parallel_unpacked_kernel",
+    "parallel_only_kernel",
+    "parallel_only_unpacked_kernel",
+    "combined_kernel",
 )
-RESEARCH_ROWS = (1,)
-RESEARCH_ITERS = {1: 30}
-RESEARCH_SHAPES = ("q/o_proj", "down_proj")
+ABLATION_ROWS = (1, 128)
+ABLATION_ITERS = {1: 40, 128: 15}
+# Scalar parallel_only at M=128 can be multi-second/call — bail early.
+SLOW_CALL_S = 2.0
+ABLATION_BUDGET_S = 10 * 60
 
 
 def load_kernel():
@@ -107,9 +110,9 @@ def summarize(times, rows, n_in, n_out, weight_bytes):
 def weight_for(kernel_name, w):
     if kernel_name in UNPACKED_KERNELS:
         arg = to_unpacked(w)
-        return arg, arg.numel()  # int8 bytes
+        return arg, arg.numel()
     arg = pack(w)
-    return arg, arg.numel()  # packed uint8 bytes
+    return arg, arg.numel()
 
 
 def validate_smoke():
@@ -121,11 +124,15 @@ def validate_smoke():
         rtol=0,
         atol=0,
     )
-    bf16_bytes = w.numel() * 2
-    packed_bytes = packed.numel()
+    torch.testing.assert_close(
+        torch.ops.bitnet_cpp.parallel_kernel(x, packed, s),
+        torch.ops.bitnet_cpp.combined_kernel(x, packed, s),
+        rtol=0,
+        atol=0,
+    )
     print(
-        f"Smoke OK | packed {packed_bytes} B vs bf16 {bf16_bytes} B "
-        f"({bf16_bytes / packed_bytes:.1f}x denser) | flagship={KERNEL}"
+        f"Smoke OK | flagship={KERNEL} | "
+        f"avx==combined==parallel (packed k/v M=1)"
     )
 
 
@@ -183,31 +190,92 @@ def bench_flagship():
     return results
 
 
-def bench_research_others():
+def bench_ablation():
+    """Every kernel × every shape × M=1,128 — with slow-call / budget guards."""
     results = []
-    others = [k for k in RESEARCH_KERNELS if k != KERNEL]
+    t0 = time.perf_counter()
     print(
-        f"\n== Table: other kernels (light) ==\n"
-        f"{'kernel':<24}{'layer':<12}{'M':>4}{'p50':>8}{'p95':>8}{'GB/s':>7}"
+        f"\n== Table: ablation (all kernels) ==\n"
+        f"{'kernel':<32}{'layer':<14}{'M':>4}{'p50':>8}{'p95':>8}{'GB/s':>7}  note"
     )
-    for kname in others:
-        for rows in RESEARCH_ROWS:
-            n_iter = RESEARCH_ITERS[rows]
-            for layer in RESEARCH_SHAPES:
-                n_in, n_out = LAYER_SHAPES[layer]
+    skipped = []
+    for kname in ABLATION_KERNELS:
+        for rows in ABLATION_ROWS:
+            if time.perf_counter() - t0 > ABLATION_BUDGET_S:
+                skipped.append(f"budget>{ABLATION_BUDGET_S:.0f}s remaining={kname}/M>={rows}")
+                print(f"ABORT ablation: exceeded {ABLATION_BUDGET_S:.0f}s wall budget")
+                return results, skipped
+
+            n_iter = ABLATION_ITERS[rows]
+            for layer, (n_in, n_out) in LAYER_SHAPES.items():
+                if time.perf_counter() - t0 > ABLATION_BUDGET_S:
+                    skipped.append(f"budget at {kname} {layer} M={rows}")
+                    print(f"ABORT ablation: exceeded {ABLATION_BUDGET_S:.0f}s wall budget")
+                    return results, skipped
+
                 x, w, scale = make_inputs(n_in, n_out, rows)
                 w_arg, w_bytes = weight_for(kname, w)
                 fn = lambda x=x, w_arg=w_arg, scale=scale, kname=kname: call_kernel(
                     kname, x, w_arg, scale
                 )
-                stats = summarize(time_op(fn, n_iter, warmup=3), rows, n_in, n_out, w_bytes)
+
+                # Probe: skip configs where a single call is already unreasonable.
+                tp = time.perf_counter()
+                fn()
+                probe = time.perf_counter() - tp
+                if probe > SLOW_CALL_S:
+                    note = f"SKIP probe={probe:.2f}s>{SLOW_CALL_S}s"
+                    print(
+                        f"{kname:<32}{layer:<14}{rows:>4}{'—':>8}{'—':>8}{'—':>7}  {note}"
+                    )
+                    skipped.append(f"{kname} {layer} M={rows} {note}")
+                    results.append(
+                        {
+                            "table": "ablation",
+                            "layer": layer,
+                            "rows": rows,
+                            "op": "ternary",
+                            "kernel": kname,
+                            "in_features": n_in,
+                            "out_features": n_out,
+                            "weight_bytes": w_bytes,
+                            "bf16_weight_bytes": w.numel() * 2,
+                            "threads": torch.get_num_threads(),
+                            "iterations": 0,
+                            "p50_ms": float("nan"),
+                            "p95_ms": float("nan"),
+                            "tokens_per_s": float("nan"),
+                            "gops": float("nan"),
+                            "weight_gbps": float("nan"),
+                            "skipped": note,
+                        }
+                    )
+                    # If M=1 is already too slow, don't bother M=128 for this kernel.
+                    if rows == 1:
+                        for layer2, (n_in2, n_out2) in LAYER_SHAPES.items():
+                            if layer2 == layer:
+                                continue
+                            skipped.append(f"{kname} {layer2} M=1 skipped-after-slow-sibling")
+                        # break inner layer loop and also skip M=128 for this kernel
+                        # by marking and using a flag
+                        break
+                    continue
+
+                # Fewer iters if probe is sluggish but under the hard cap.
+                iters = n_iter
+                warmup = 3
+                if probe > 0.25:
+                    iters = max(5, n_iter // 4)
+                    warmup = 1
+
+                stats = summarize(time_op(fn, iters, warmup=warmup), rows, n_in, n_out, w_bytes)
                 print(
-                    f"{kname:<24}{layer:<12}{rows:>4}{stats['p50_ms']:>8.3f}"
+                    f"{kname:<32}{layer:<14}{rows:>4}{stats['p50_ms']:>8.3f}"
                     f"{stats['p95_ms']:>8.3f}{stats['weight_gbps']:>7.2f}"
                 )
                 results.append(
                     {
-                        "table": "research",
+                        "table": "ablation",
                         "layer": layer,
                         "rows": rows,
                         "op": "ternary",
@@ -217,19 +285,30 @@ def bench_research_others():
                         "weight_bytes": w_bytes,
                         "bf16_weight_bytes": w.numel() * 2,
                         "threads": torch.get_num_threads(),
-                        "iterations": n_iter,
+                        "iterations": iters,
+                        "skipped": "",
                         **stats,
                     }
                 )
-    return results
+            else:
+                continue
+            # broke from layer loop due to slow M=1 — skip remaining rows for kernel
+            break
+
+    return results, skipped
 
 
 def save(results, prefix="kernel"):
     out = Path(__file__).resolve().parent / "results"
     out.mkdir(exist_ok=True)
     path = out / f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    keys = []
+    for row in results:
+        for k in row:
+            if k not in keys:
+                keys.append(k)
     with path.open("w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=results[0].keys())
+        w = csv.DictWriter(f, fieldnames=keys)
         w.writeheader()
         w.writerows(results)
     print(f"Saved {path}")
@@ -242,17 +321,22 @@ def main():
     torch.set_num_threads(4)
     print(
         f"""
-=== Kernel microbench (paper) ===
-Host threads={torch.get_num_threads()}  flagship={KERNEL}
-Primary: M=1 decode-bound + M=128 prefill-bound vs bf16 / ActQuant baselines
-Secondary: other kernels, light (no baselines)
+=== Kernel microbench ===
+threads={torch.get_num_threads()}  flagship={KERNEL}
+Flagship: vs bf16 / ActQuant | Ablation: all kernels (slow-call>{SLOW_CALL_S}s skipped,
+budget={ABLATION_BUDGET_S:.0f}s)
 """.strip()
     )
     load_kernel()
     validate_smoke()
     rows = bench_flagship()
-    rows.extend(bench_research_others())
+    abl, skipped = bench_ablation()
+    rows.extend(abl)
     save(rows)
+    if skipped:
+        print(f"\nSkipped {len(skipped)} configs:")
+        for s in skipped:
+            print(f"  - {s}")
 
 
 if __name__ == "__main__":
