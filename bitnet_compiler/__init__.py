@@ -10,7 +10,7 @@ import torch
 from loguru import logger
 from transformers import AutoModel
 
-import bitnet_compiler.compiler as compiler
+from bitnet_compiler.compiler import compile_model
 
 # Disable Triton warning
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "0")
@@ -63,4 +63,4 @@ def main(debug: bool) -> None:
     model = AutoModel.from_pretrained(MODEL_DIR, device_map="cpu").eval()
 
     logger.info("Running graph transform")
-    model = compiler.graph_transform(model)
+    model = compile_model(model)

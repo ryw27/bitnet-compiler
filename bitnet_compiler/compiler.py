@@ -23,14 +23,18 @@ QUANT_OP_ORDER: list = [
     ("To", torch.ops.aten.to.dtype),
     ("Mul", torch.ops.aten.mul.Tensor),
 ]
-# avx_kernel | avx_unpacked_kernel | parallel_kernel | parallel_unpacked_kernel | combined_kernel
+PACKED_KERNELS = [
+    "avx_kernel",
+    "parallel_kernel",
+    "combined_kernel",
+]
+UNPACKED_KERNELS = ["avx_unpacked_kernel", "parallel_unpacked_kernel"]
 KERNEL = "combined_kernel"
-UNPACKED_KERNELS = {"avx_unpacked_kernel", "parallel_unpacked_kernel"}
 
 
-def prepare_weight(weight: torch.Tensor) -> torch.Tensor:
-    """Pack weights if necessary"""
-    if KERNEL in UNPACKED_KERNELS:
+def prepare_weight(weight: torch.Tensor, kernel: str) -> torch.Tensor:
+    """Pack weights if necessary for the selected kernel."""
+    if kernel in UNPACKED_KERNELS:
         return weight.to(torch.float32).round().to(torch.int8).contiguous()
     return torch.ops.bitnet_cpp.pack_weights(weight)
 
@@ -46,25 +50,36 @@ def show_node(node):
 
 
 @torch.library.custom_op("bitnet::bitlinear", mutates_args=())
-def bitlinear(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Dispatch to KERNEL"""
-    result = getattr(torch.ops.bitnet_cpp, KERNEL)(x.contiguous(), weight, scale)
+def bitlinear(
+    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, kernel: str
+) -> torch.Tensor:
+    """Dispatch to the named bitnet_cpp kernel."""
+    result = getattr(torch.ops.bitnet_cpp, kernel)(x.contiguous(), weight, scale)
     return result
 
 
 @bitlinear.register_fake
-def _(x, weight, scale):
+def _(x, weight, scale, kernel):
     """Fake op"""
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
 
-def graph_transform(org_bitnet: nn.Module) -> nn.Module:
+def compile_model(org_bitnet: nn.Module, kernel: str = KERNEL) -> fx.GraphModule:
     """Transform the model graph by replacing quant and projections with our custom op"""
 
-    # Export the model graph with torch.export()
+    # Use dummy input ids
     dummy_input_ids = torch.randint(0, VOCAB_SIZE, (1, 128), dtype=torch.long)
+    # Dynamic sequence length
+    seq_len = export.Dim("seq_len", min=1, max=4096)
+    # Export the model graph with torch.export()
     exported: export.ExportedProgram = export.export(
-        org_bitnet, args=(dummy_input_ids,), kwargs={"use_cache": False}
+        org_bitnet,
+        args=(dummy_input_ids,),
+        kwargs={"use_cache": False},
+        dynamic_shapes={
+            "input_ids": {1: seq_len},
+            "use_cache": None,
+        },
     )
     gm = exported.graph_module
 
@@ -92,7 +107,7 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
         raw_input = find_fake_quant_input(node)
 
         with torch.no_grad():
-            kernel_weight = prepare_weight(param_map[weight.name])
+            kernel_weight = prepare_weight(param_map[weight.name], kernel)
         buf_name = f"kernel_{weight.name}"
         gm.register_buffer(buf_name, kernel_weight)
 
@@ -100,7 +115,7 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
             weight_node = gm.graph.get_attr(buf_name)
             new_node = gm.graph.call_function(
                 torch.ops.bitnet.bitlinear.default,
-                args=(raw_input, weight_node, scale),
+                args=(raw_input, weight_node, scale, kernel),
             )
 
         mul_node.replace_all_uses_with(new_node)
@@ -114,8 +129,8 @@ def graph_transform(org_bitnet: nn.Module) -> nn.Module:
     logger.info(
         "Replaced {} projections with {} ({})",
         replaced,
-        KERNEL,
-        "unpacked int8" if KERNEL in UNPACKED_KERNELS else "packed uint8",
+        kernel,
+        "unpacked int8" if kernel in UNPACKED_KERNELS else "packed uint8",
     )
     return gm
 
