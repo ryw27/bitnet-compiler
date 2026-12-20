@@ -19,6 +19,12 @@ dependencies = [
 
 [project.scripts]
 bitnetc = "bitnet_compiler:main"
+# Dev-only: requires editable install from this repo (tests are not in the wheel).
+benchc = "tests.run_tests:run_tests"
+
+[tool.hatch.build]
+# Editable installs put the repo root on sys.path so `tests` / `benchc` resolve.
+dev-mode-dirs = ["."]
 
 [tool.hatch.build.targets.wheel]
 packages = ["bitnet_compiler"]
